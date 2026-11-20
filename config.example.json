@@ -1,0 +1,110 @@
+{
+  "Vm": {
+    "VmrunPath": "C:\\path\\to\\vmrun.exe",
+    "DefaultVm": "Win11-x64",
+    "Instances": [
+      {
+        "Name": "Win11-x64",
+        "VmxPath": "C:\\path\\to\\Win11-x64\\Win11-x64.vmx",
+        "VmPassword": "",
+        "GuestUsername": "YourUser",
+        "GuestPassword": "YourPass",
+        "Headless": false,
+        "RestoreTab": true,
+        "Kdnet": {
+          "Port": 50000,
+          "Key": "your.win11.kdnet.key.here"
+        },
+        "Frida": {
+          "Port": 27042,
+          "ServerPath": "C:\\Tools\\frida-server.exe"
+        },
+        "Guest": {
+          "DbgsrvPort": 5064,
+          "AgentPort": 24447,
+          "AgentBaseUrl": "",
+          "PreferAgent": true,
+          "TempDir": "C:\\Windows\\Temp"
+        },
+        "Snapshots": {
+          "DeleteEnabled": false,
+          "ProtectedSnapshots": [
+            "known-good"
+          ],
+          "PreventLastSnapshotDeletion": true,
+          "DefaultSnapshotName": "known-good"
+        },
+        "Timeouts": {
+          "VmStartSeconds": 90,
+          "VmStopSeconds": 90,
+          "VmSnapshotCreateSeconds": 180
+        }
+      },
+      {
+        "Name": "Win10-x64",
+        "VmxPath": "C:\\path\\to\\Win10-x64\\Win10-x64.vmx",
+        "VmPassword": "",
+        "GuestUsername": "YourUser",
+        "GuestPassword": "YourPass",
+        "Headless": false,
+        "RestoreTab": true,
+        "Kdnet": {
+          "Port": 50001,
+          "Key": "your.win10.kdnet.key.here"
+        },
+        "Frida": {
+          "Port": 27042,
+          "ServerPath": "C:\\Tools\\frida-server.exe"
+        },
+        "Guest": {
+          "DbgsrvPort": 5064,
+          "AgentPort": 24447,
+          "AgentBaseUrl": "",
+          "PreferAgent": true,
+          "TempDir": "C:\\Windows\\Temp"
+        },
+        "Snapshots": {
+          "DeleteEnabled": false,
+          "ProtectedSnapshots": [
+            "known-good"
+          ],
+          "PreventLastSnapshotDeletion": true,
+          "DefaultSnapshotName": "known-good"
+        }
+      }
+    ]
+  },
+  "Timeouts": {
+    "VmStartSeconds": 60,
+    "VmStopSeconds": 60,
+    "VmPauseResumeSeconds": 10,
+    "VmSnapshotCreateSeconds": 120,
+    "VmSnapshotRestoreSeconds": 60,
+    "VmSnapshotDeleteSeconds": 60,
+    "VmListSeconds": 10,
+    "VmToolsCheckSeconds": 5,
+    "VmScreenshotSeconds": 20,
+    "BootGraceSeconds": 90,
+    "ToolsWaitSeconds": 60,
+    "DesktopSettleSeconds": 15,
+    "GuestCommandSeconds": 120,
+    "GuestFileTransferSeconds": 300
+  },
+  "UserModeDebug": {
+    "X64dbgPath": "C:\\path\\to\\x64dbg",
+    "GuestToolsPath": "C:\\Tools",
+    "StartupTimeoutSeconds": 60,
+    "AuthToken": "",
+    "LaunchMode": "auto"
+  },
+  "KernelDebug": {
+    "EnginePath": "C:\\path\\to\\Debuggers\\x64",
+    "ExtensionPath": "",
+    "SymbolPath": "srv*C:\\Symbols*https://msdl.microsoft.com/download/symbols",
+    "Scripts": [],
+    "StartupTimeoutSeconds": 30,
+    "CommandTimeoutSeconds": 30,
+    "Preflight": true,
+    "PreflightGuestBcd": true
+  }
+}

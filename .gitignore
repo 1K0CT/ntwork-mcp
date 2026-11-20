@@ -1,0 +1,8 @@
+/tmp
+/target
+/config.json
+/appsettings.json
+*.local.json
+.env
+__pycache__/
+*.pyc
