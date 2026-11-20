@@ -16,7 +16,7 @@ use crate::error::{VmError, is_encrypted_vm_auth_failure};
 use crate::vmrun::{VmrunClient, VmrunOutput};
 use crate::winutil::{
     capture_workstation_window_to_png, is_process_running, normalize_vmx_path, vmx_exists,
-    vmx_is_encrypted,
+    vmx_is_encrypted, workstation_window_on_primary_monitor,
 };
 
 pub use types::{RestartMode, SnapshotList, ToolsState, VmPowerState};
@@ -1315,39 +1315,58 @@ impl VmController {
         // A stale file would mask a failed capture.
         let _ = tokio::fs::remove_file(&path).await;
 
-        let (source, fallback_reason) = match self.capture_guest_png(&vm, &path).await {
-            Ok(()) => ("guest (vmrun captureScreen)", None),
-            Err(err) => {
-                let reason = err.to_string();
-                debug!(
-                    vm = %vm.name,
-                    %reason,
-                    "guest captureScreen failed; falling back to host Workstation window capture"
-                );
-                // Focus or reopen the VM tab so the host capture shows this VM.
-                let _ = tokio::fs::remove_file(&path).await;
-                self.focus_or_reopen_workstation_tab(&vm, false).await;
-                tokio::time::sleep(Duration::from_millis(2000)).await;
-                let capture_path = path.clone();
-                let host = tokio::task::spawn_blocking(move || {
-                    capture_workstation_window_to_png(&capture_path)
-                })
-                .await;
-                match host {
-                    Ok(Ok(_)) => ("host Workstation window", Some(reason)),
-                    Ok(Err(host_err)) => {
-                        return Err(VmError::Other(format!(
-                            "Guest screenshot failed: {reason}. Host-side fallback failed: \
-                             {host_err}. Ensure VMware Workstation is running with this VM's GUI \
-                             tab open, or configure GuestUsername/GuestPassword (and the guest \
-                             blank-password policy) for guest capture."
-                        )));
+        // PrintWindow captures are DPI-sensitive. When Workstation is on a
+        // secondary monitor, its physical window can be larger than the
+        // virtualized rectangle a non-DPI-aware caller sees; host capture is
+        // therefore attempted first there, with guest capture as fallback.
+        let host_first = matches!(workstation_window_on_primary_monitor(), Ok(false));
+        let (source, fallback_reason) = if host_first {
+            match self.capture_host_png(&vm, &path).await {
+                Ok(()) => ("host Workstation window (secondary monitor)", None),
+                Err(host_err) => {
+                    let host_reason = host_err.to_string();
+                    debug!(
+                        vm = %vm.name,
+                        %host_reason,
+                        "host Workstation capture failed on a secondary monitor; trying guest capture"
+                    );
+                    let _ = tokio::fs::remove_file(&path).await;
+                    match self.capture_guest_png(&vm, &path).await {
+                        Ok(()) => (
+                            "guest (vmrun captureScreen)",
+                            Some(format!(
+                                "Host Workstation capture failed first: {host_reason}"
+                            )),
+                        ),
+                        Err(guest_err) => {
+                            return Err(VmError::Other(format!(
+                                "Host Workstation capture failed: {host_reason}. Guest capture \
+                                 fallback failed: {guest_err}."
+                            )));
+                        }
                     }
-                    Err(join_err) => {
-                        return Err(VmError::Other(format!(
-                            "Guest screenshot failed: {reason}. Host-side fallback task failed: \
-                             {join_err}."
-                        )));
+                }
+            }
+        } else {
+            match self.capture_guest_png(&vm, &path).await {
+                Ok(()) => ("guest (vmrun captureScreen)", None),
+                Err(err) => {
+                    let reason = err.to_string();
+                    debug!(
+                        vm = %vm.name,
+                        %reason,
+                        "guest captureScreen failed; falling back to host Workstation window capture"
+                    );
+                    match self.capture_host_png(&vm, &path).await {
+                        Ok(()) => ("host Workstation window", Some(reason)),
+                        Err(host_err) => {
+                            return Err(VmError::Other(format!(
+                                "Guest screenshot failed: {reason}. Host-side fallback failed: \
+                                 {host_err}. Ensure VMware Workstation is running with this VM's \
+                                 GUI tab open, or configure GuestUsername/GuestPassword (and the \
+                                 guest blank-password policy) for guest capture."
+                            )));
+                        }
                     }
                 }
             }
@@ -1385,6 +1404,26 @@ impl VmController {
             source,
             fallback_reason,
         })
+    }
+
+    /// Host-side Workstation window capture. Focuses or reopens the active
+    /// VM's tab first so the window does not show a different VM.
+    async fn capture_host_png(&self, vm: &ActiveVm, path: &Path) -> Result<(), VmError> {
+        let _ = tokio::fs::remove_file(path).await;
+        self.focus_or_reopen_workstation_tab(vm, false).await;
+        tokio::time::sleep(Duration::from_millis(2000)).await;
+        let capture_path = path.to_path_buf();
+        match tokio::task::spawn_blocking(move || capture_workstation_window_to_png(&capture_path))
+            .await
+        {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(err)) => Err(VmError::Other(format!(
+                "Host-side Workstation window capture failed: {err}"
+            ))),
+            Err(join_err) => Err(VmError::Other(format!(
+                "Host-side Workstation capture task failed: {join_err}."
+            ))),
+        }
     }
 
     /// Guest-side capture via `vmrun captureScreen`. The caller falls back to
@@ -1672,7 +1711,8 @@ impl VmController {
                     self.boot_status_line(vm, power, tools).await
                 ));
                 out.push_str(
-                    "  display: vm_screenshot captures the guest screen (encrypted VMs supported)\n",
+                    "  display: vm_screenshot is monitor-aware (host-first on a secondary monitor; \
+                     guest capture with host fallback); encrypted VMs supported\n",
                 );
                 out.push_str(&format!(
                     "  encrypted: {} | headless default: {}\n",

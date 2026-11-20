@@ -123,9 +123,15 @@ src/
    (`ToolsWaitSeconds`), then `DesktopSettleSeconds`, reporting a boot anomaly
    instead of a false success. The power-result helper auto-captures a screenshot
    on a Tools warning.
-9. `vm_screenshot` supports encrypted VMs: pass `-vp` plus `-gu/-gp`; if guest
-   capture fails, fall back to `winutil::capture_workstation_window_to_png` after
-   focusing/reopening the VM tab.
+9. `vm_screenshot` supports encrypted VMs with `-vp` plus `-gu/-gp` (guest path).
+   Backend order is monitor-aware: when the Workstation window is on a
+   non-primary monitor, try `winutil::capture_workstation_window_to_png` first
+   after focusing/reopening the VM tab, then guest capture; on the primary
+   monitor or with no GUI window, try guest capture first, then host. The host
+   capture must set the thread to per-monitor-v2 DPI awareness before
+   `GetWindowRect`/`PrintWindow`; otherwise secondary-monitor captures are
+   cropped/zoomed. Host captures include Workstation chrome; guest captures are
+   the clean framebuffer.
 10. Tools return human-readable text for LLM callers (screenshot returns
     `CallToolResult` with a text block + JPEG image block).
 11. Guest commands run through an uploaded batch file on both channels. VIX's
@@ -342,7 +348,13 @@ reported, never enabled. `Delete`/`enable`/`disable` require a frozen target.
 - Offline snapshot/delete closes the Workstation tab; `vmware.exe <vmx>` reopens
   it asynchronously (a few seconds) without powering on.
 - `vmrun captureScreen` needs guest auth; host PrintWindow fallback works during
-  boot/login and is verified.
+  boot/login and is verified. On a secondary monitor with a different DPI, a
+  non-DPI-aware caller gets a virtualized `GetWindowRect` (for example 1721x975)
+  while PrintWindow renders physical pixels (2582x1462), producing a cropped
+  "zoomed" image. Set `SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2)` around
+  the capture. `PrintWindow` on the VMware `MKSEmbedded` child returns false;
+  top-level `PrintWindow(PW_RENDERFULLCONTENT)` works after the DPI fix.
+  See `docs/screenshot-multimonitor.md`.
 - Agent HTTP health is fast with a persistent, no-proxy reqwest client; first
   connection can be slow. Agent URL = AgentBaseUrl or guest IP + AgentPort;
   health/URL caches are short-lived and fall back to VIX in auto mode.
@@ -403,6 +415,14 @@ running, guest-command refusal while frozen, unresolved-breakpoint rejection
 without session loss, disconnect, and guest liveness. A broken zero-byte nt PDB
 cache entry caused export-only symbols; moving it made DbgEng load the private
 PDB.
+
+Screenshot live test with Workstation maximized on a 150% DPI secondary monitor:
+guest capture produced the full 2558x1272 framebuffer; host PrintWindow without
+a DPI context produced a cropped 1721x975 image; after per-monitor-v2 awareness
+the host capture was the complete 2582x1462 window. The debug MCP `screenshot`
+smoke selected `host Workstation window (secondary monitor)` and saved the full
+PNG. Guest fallback remains for host-capture failures. See
+`docs/screenshot-multimonitor.md`.
 
 ## Tool catalog (29)
 

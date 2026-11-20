@@ -1,6 +1,6 @@
 # ntwork-mcp
 
-基于 Rust 的 VMware Workstation MCP 服务器，作为 [windbg-mcp](../windbg-mcp)
+基于 Rust 的 VMware Workstation MCP 服务器，作为 [windbg-mcp](https://github.com/memoryforensics1/windbg-mcp)
 虚拟机控制与客机执行层的优化替代。它将 VM 生命周期、客机操作、用户态调试和
 KDNET 内核调试统一暴露为 MCP 工具，供 Claude Code 等 MCP 客户端驱动实验环境。
 
@@ -26,7 +26,7 @@ VM/Guest 管理通道。
 - VM 生命周期：启动 / 关机 / 重启 / 暂停 / 恢复
 - 快照创建 / 列表 / 恢复 / 删除（带安全保护）
 - 多 VM 配置与运行时切换
-- 启动健康检查、桌面稳定等待、截图（Guest 失败时回退宿主机窗口截图）
+- 启动健康检查、桌面稳定等待、多显示器感知截图（副屏优先宿主机窗口截图，Guest 截图回退）
 - 客机命令执行：捕获 stdout/stderr/退出码，支持同步与异步任务
 - 宿主机 ↔ 客机文件互传（下载原子提交）
 - 双通道客机执行：
@@ -278,7 +278,7 @@ kd_control continue -> kd_disconnect
 | `vm_select` / `vm_set_target` | 切换已配置 VM / 任意 .vmx 路径 |
 | `vm_start` / `vm_stop` / `vm_restart` / `vm_pause` / `vm_resume` | 电源控制 |
 | `vm_snapshot_list` / `vm_snapshot_create` / `vm_snapshot_restore` / `vm_snapshot_delete` | 快照管理 |
-| `vm_screenshot` | Guest 截图；失败自动回退 Workstation 窗口截图 |
+| `vm_screenshot` | 多显示器感知的 Guest/宿主机截图，自动回退 |
 | `guest_run_command` | 在 Guest 中执行 cmd.exe；sync/async；backend=auto/agent/vix |
 | `guest_job` | 任务 status/output/wait/cancel/list |
 | `guest_transfer_to_vm` / `guest_transfer_from_vm` | 宿主机 ↔ 客机文件复制 |
@@ -473,7 +473,17 @@ kd_execute command=".reload /f nt"
 
 启动/重启/自动启动后，最多等待 `ToolsWaitSeconds` 让 Tools running，再等待 `DesktopSettleSeconds` 使桌面就绪。`get_system_state` 会显示 booting / suspected boot anomaly（启动修复、BSOD、启动卡死等）。
 
-启动警告结果会自动附带截图。`vm_screenshot` 首选 `vmrun captureScreen`；Guest 认证/Tools 不可用时，会聚焦目标 VM 标签页并用宿主机 `PrintWindow` 截取 Workstation 窗口。PNG 落盘，返回缩放 JPEG；工具文本会注明来源。
+启动警告结果会自动附带截图。`vm_screenshot` 根据 Workstation 窗口所在显示器选择后端：
+
+- **Workstation 位于非主显示器**：优先聚焦目标 VM 标签页并截取宿主机 Workstation 窗口
+  （`PrintWindow`），失败时回退到 Guest `vmrun captureScreen`；
+- **Workstation 位于主显示器或没有 GUI 窗口**：优先 Guest `vmrun captureScreen`，
+  失败时回退到宿主机窗口截图。
+
+宿主机截图线程会先切换到 per-monitor-v2 DPI 感知，再调用 `GetWindowRect` / `PrintWindow`。
+否则 Windows 返回虚拟化的逻辑坐标，而合成器按物理像素绘制，副屏且 DPI 不同时就会出现
+放大/右侧或底部被裁掉的截图。宿主机截图包含 Workstation 窗口边框与标签栏，Guest 截图是
+干净的 Guest 帧缓冲。PNG 落盘，返回缩放 JPEG；工具文本会注明实际来源及回退原因。
 
 ### 运行中的加密 VM 与快照
 
@@ -543,6 +553,7 @@ docs/               阶段研究文档
   - 内核冻结时客机命令被拒绝，continue 后恢复；断连后客机命令成功，确认目标未被留在冻结状态
   - 未解析断点表达式被拒绝且会话保持；`nt` 私有符号可从配置的缓存/符号服务器加载
   - DbgEng 点命令验证：`.sympath`、`.extpath`、`.chain`、`.lastevent`、`.bugcheck`、`.time`、`.effmach`、`.srcpath`、`.context`、`.frame`、`.exr -1`、`.scriptproviders`、`.scriptlist`、`.symopt`、`.outmask`、`.trap`、`.process`、`.echo`、`.reload /f nt` 均正常；JavaScript 文件可通过 `.scriptload`/`.scriptunload` 加载/卸载，`lm m nt` 确认私有 PDB
+- 多显示器截图实测（Workstation 位于 150% DPI 副屏）：Guest 截图为完整 2558x1272 帧缓冲；非 DPI 感知的宿主机 PrintWindow 得到 1721x975 裁剪图；per-monitor-v2 感知后得到完整 2582x1462 Workstation 窗口。MCP screenshot smoke 选择宿主机副屏路径并保存完整 PNG。
 - `Win10_x64_22h2_sep` 用户态调试（实测插件提供 80 个工具）：
   - 首次将宿主机 x64dbg 整树部署到 `C:\Tools\x64dbg`，创建 3 个 `C:\Tools` 符号链接，写入 `0.0.0.0` 配置（32 位 token），添加防火墙规则，并通过 VIX 交互启动 x64dbg
   - x64 与 x86 均验证：`umd_list_tools`、`GetDebugState`、`Echo`、`LoadBinary`（notepad 与 SysWOW64 notepad）、`StopDebug`

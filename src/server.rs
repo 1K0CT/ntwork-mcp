@@ -878,10 +878,12 @@ impl NtworkServer {
         description = "Capture the active VM's display as an image for visual inspection. Use \
                        this to diagnose Startup Repair, a BSOD, a login prompt, or any unexpected \
                        guest state after vm_start/vm_restart. Works for encrypted VMs when the VM \
-                       password is configured. If guest captureScreen fails (no VMware Tools, \
-                       recovery screen, empty/anonymous guest credentials), the server falls back \
-                       to capturing the Workstation window on the host. The raw PNG is saved to \
-                       disk; a downscaled JPEG is returned inline."
+                       password is configured. Backend selection is monitor-aware: with the \
+                       Workstation window on a non-primary monitor, host window capture is tried \
+                       first and guest capture is the fallback; otherwise guest capture is first \
+                       with host fallback. Host capture is per-monitor DPI aware and includes the \
+                       Workstation chrome. The raw PNG is saved to disk; a downscaled JPEG is \
+                       returned inline."
     )]
     async fn vm_screenshot(&self, Parameters(args): Parameters<ScreenshotArgs>) -> CallToolResult {
         match self
@@ -1216,8 +1218,10 @@ fn build_instructions(config: &AppConfig) -> String {
          `vm_snapshot_delete` — snapshot management.\n\
          - `vm_screenshot` — capture the guest display (PNG saved; JPEG returned inline). Use it to \
          diagnose Startup Repair, BSODs, login screens, or any unexpected boot result. Works for \
-         encrypted VMs too; if guest capture fails, it falls back to a host-side Workstation \
-         window screenshot.\n\
+         encrypted VMs too. Backend selection is monitor-aware: with Workstation on a secondary \
+         monitor, host window capture is tried first and guest capture is the fallback; otherwise \
+         guest capture is first with host fallback. Host capture is DPI aware and includes the \
+         Workstation chrome.\n\
          - `guest_run_command` — run cmd.exe in the guest with stdout/stderr/exit-code capture; \
          mode=sync or async; backend=auto|agent|vix. Requires a running VM, VMware Tools running, \
          and guest credentials.\n\

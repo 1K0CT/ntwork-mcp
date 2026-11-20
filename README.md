@@ -1,7 +1,7 @@
 # ntwork-mcp
 
 Rust MCP server for VMware Workstation VM control, guest operations, user-mode
-debugging, and KDNET kernel debugging. It replaces [windbg-mcp](../windbg-mcp)'s
+debugging, and KDNET kernel debugging. It replaces [windbg-mcp](https://github.com/memoryforensics1/windbg-mcp)'s
 VM-control and guest-execution layers, forwards user-mode debugging to x64dbg +
 x64dbg-mcp, and runs kernel sessions in an isolated DbgEng worker.
 
@@ -33,7 +33,8 @@ management.
 - VM lifecycle: start / stop / restart / pause / resume
 - Snapshot create / list / restore / delete with safety guards
 - Multi-VM configuration and runtime selection
-- Boot health checks, desktop settle, and screenshots with host-side fallback
+- Boot health checks, desktop settle, and multi-monitor-aware screenshots
+  (host capture first on a secondary monitor, guest capture with host fallback)
 - Guest commands with stdout/stderr/exit-code capture, sync and async jobs
 - Host <-> guest file transfer with atomic downloads
 - Dual guest-execution channels:
@@ -298,7 +299,7 @@ KDNET port/key and all guest credentials stay per VM.
 | `vm_select` / `vm_set_target` | Select a configured VM / an arbitrary .vmx path |
 | `vm_start` / `vm_stop` / `vm_restart` / `vm_pause` / `vm_resume` | Power control |
 | `vm_snapshot_list` / `vm_snapshot_create` / `vm_snapshot_restore` / `vm_snapshot_delete` | Snapshots |
-| `vm_screenshot` | Guest capture with automatic host-window fallback; returns an image block |
+| `vm_screenshot` | Monitor-aware guest/host capture with automatic fallback; returns an image block |
 | `guest_run_command` | Run cmd.exe in the guest; sync or async; backend auto/agent/vix |
 | `guest_job` | Job status/output/wait/cancel/list |
 | `guest_transfer_to_vm` / `guest_transfer_from_vm` | Host <-> guest file copy |
@@ -603,11 +604,22 @@ VMware Tools, then `DesktopSettleSeconds` for the guest desktop. Boot-watch stat
 is shown by `get_system_state`; a VM that never brings Tools up is flagged as a
 suspected boot anomaly (Startup Repair, BSOD, stalled boot).
 
-Warning results automatically include a screenshot. `vm_screenshot` prefers
-`vmrun captureScreen`; when guest auth or Tools is unavailable, it falls back to a
-host-side `PrintWindow` capture of the Workstation window after focusing the VM
-tab. Raw PNGs are saved to disk; a downscaled JPEG is returned inline. The tool
-text states whether the image came from guest capture or the host fallback.
+Warning results automatically include a screenshot. `vm_screenshot` chooses the
+capture backend from the Workstation window's monitor:
+
+- **Workstation on a non-primary monitor:** try the host-side `PrintWindow`
+  capture of the Workstation window first (after focusing the VM tab), then fall
+  back to guest `vmrun captureScreen`.
+- **Workstation on the primary monitor, or no GUI window:** try guest
+  `vmrun captureScreen` first, then fall back to the host window.
+
+The host path sets the capture thread to per-monitor-v2 DPI awareness before
+calling `GetWindowRect`/`PrintWindow`. Without that, Windows returns virtualized
+logical coordinates while the compositor paints physical pixels, which produces
+the zoomed/partially cropped image seen on secondary monitors with different DPI.
+Host captures include the Workstation chrome; guest captures are the clean guest
+framebuffer. Raw PNGs are saved to disk; a downscaled JPEG is returned inline.
+The tool text states which backend was used and, for fallbacks, why.
 
 ### Running encrypted VMs and snapshots
 
@@ -698,6 +710,11 @@ docs/               phase research notes
     `.trap`, `.process`, `.echo`, and `.reload /f nt` all executed; a JavaScript
     file loaded and unloaded through `.scriptload`/`.scriptunload`, and
     `lm m nt` confirmed the private PDB
+- Multi-monitor screenshot test with Workstation on a 150% DPI secondary
+  monitor: guest capture produced the full 2558x1272 framebuffer; a non-DPI-aware
+  host PrintWindow produced a cropped 1721x975 image; per-monitor-v2 awareness
+  produced the complete 2582x1462 Workstation window. The MCP screenshot smoke
+  selected the host-secondary path and saved the full PNG.
 - User-mode debugging on Win10_x64_22h2_sep (plugin build exposing 80 tools):
   - first run deployed the host x64dbg tree to `C:\Tools\x64dbg`, created the
     three `C:\Tools` symlinks, wrote `0.0.0.0` configs (32-hex tokens), added

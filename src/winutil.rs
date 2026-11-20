@@ -204,22 +204,13 @@ pub fn vmx_exists(path: &str) -> bool {
     Path::new(path).is_file()
 }
 
-/// Capture the visible VMware Workstation window (including the focused VM
-/// tab) to a PNG. This is the fallback when `vmrun captureScreen` cannot use
-/// guest authentication, e.g. during Windows Startup Repair or a BSOD.
+/// Find the visible VMware Workstation top-level window.
 #[cfg(windows)]
-pub fn capture_workstation_window_to_png(output: &Path) -> Result<(u32, u32), String> {
-    use std::mem::{size_of, zeroed};
+fn find_workstation_window() -> Result<windows_sys::Win32::Foundation::HWND, String> {
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
-    use windows_sys::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetWindowDC, ReleaseDC, SRCCOPY, SelectObject,
-    };
-    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-        IsWindowVisible, PW_RENDERFULLCONTENT, SW_RESTORE, ShowWindow,
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
     };
 
     struct Search {
@@ -262,11 +253,93 @@ pub fn capture_workstation_window_to_png(output: &Path) -> Result<(u32, u32), St
         EnumWindows(Some(callback), &mut search as *mut Search as LPARAM);
     }
     if search.found.is_null() {
-        return Err(
-            "no visible VMware Workstation window found (is the GUI tab open?)".to_string(),
-        );
+        Err("no visible VMware Workstation window found (is the GUI tab open?)".to_string())
+    } else {
+        Ok(search.found)
     }
-    let hwnd = search.found;
+}
+
+/// Whether the Workstation window is on a non-primary monitor. A missing
+/// window is reported as an error so the caller can keep guest capture first.
+#[cfg(windows)]
+pub fn workstation_window_on_primary_monitor() -> Result<bool, String> {
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::MONITORINFOF_PRIMARY;
+
+    let hwnd = find_workstation_window()?;
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_null() {
+            return Err("MonitorFromWindow failed for the Workstation window".to_string());
+        }
+        let mut info: MONITORINFO = zeroed();
+        info.cbSize = size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(monitor, &mut info) == 0 {
+            return Err("GetMonitorInfoW failed for the Workstation window".to_string());
+        }
+        Ok(info.dwFlags & MONITORINFOF_PRIMARY != 0)
+    }
+}
+
+#[cfg(not(windows))]
+pub fn workstation_window_on_primary_monitor() -> Result<bool, String> {
+    Err("host window detection is only supported on Windows".to_string())
+}
+
+/// Temporarily make the current thread per-monitor-v2 DPI aware. Without this,
+/// GetWindowRect returns virtualized logical coordinates while PrintWindow
+/// paints physical pixels, which crops captures on a secondary monitor.
+#[cfg(windows)]
+struct DpiAwarenessGuard {
+    previous: windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT,
+}
+
+#[cfg(windows)]
+impl DpiAwarenessGuard {
+    fn enter() -> Self {
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+        };
+        let previous =
+            unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        Self { previous }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for DpiAwarenessGuard {
+    fn drop(&mut self) {
+        use windows_sys::Win32::UI::HiDpi::SetThreadDpiAwarenessContext;
+        if !self.previous.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(self.previous);
+            }
+        }
+    }
+}
+
+/// Capture the visible VMware Workstation window (including the focused VM
+/// tab) to a PNG. This is the fallback when `vmrun captureScreen` cannot use
+/// guest authentication, e.g. during Windows Startup Repair or a BSOD.
+#[cfg(windows)]
+pub fn capture_workstation_window_to_png(output: &Path) -> Result<(u32, u32), String> {
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+        DIB_RGB_COLORS, DeleteDC, DeleteObject, GetWindowDC, ReleaseDC, SRCCOPY, SelectObject,
+    };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowRect, IsIconic, PW_RENDERFULLCONTENT, SW_RESTORE, ShowWindow,
+    };
+
+    let _dpi = DpiAwarenessGuard::enter();
+    let hwnd = find_workstation_window()?;
 
     unsafe {
         if IsIconic(hwnd) != 0 {
