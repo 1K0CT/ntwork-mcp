@@ -1,15 +1,17 @@
 # ntwork-mcp
 
+[English](README.md) | [简体中文](docs/README.zh-CN.md)
+
 Rust MCP server for VMware Workstation VM control, guest operations, user-mode
 debugging, and KDNET kernel debugging. It replaces [windbg-mcp](https://github.com/memoryforensics1/windbg-mcp)'s
 VM-control and guest-execution layers, forwards user-mode debugging to x64dbg +
 x64dbg-mcp, and runs kernel sessions in an isolated DbgEng worker.
 
-**Phase 4 initial release (v0.1.0).** Scope: VM lifecycle, snapshots, guest
-command execution, host/guest file transfer, user-mode debugging through
-x64dbg-mcp, and kernel debugging over KDNET. Kernel debugging is KDNET-only; this
-project does not implement a debugger itself. The server is written in Rust and
-runs as an MCP stdio process.
+**Initial release (v0.1.0).** Scope: VM lifecycle, snapshots, guest command
+execution, host/guest file transfer, user-mode debugging through x64dbg-mcp, and
+kernel debugging over KDNET. Kernel debugging is KDNET-only; this project does
+not implement a debugger itself. The server is written in Rust and runs as an MCP
+stdio process.
 
 ## Overview
 
@@ -178,9 +180,7 @@ the same structure with abstract paths:
         "Headless": false,
         "RestoreTab": true,
         "Kdnet": { "Port": 50000, "Key": "..." },
-        "Frida": { "Port": 27042, "ServerPath": "C:\\Tools\\frida-server.exe" },
         "Guest": {
-          "DbgsrvPort": 5064,
           "AgentPort": 24447,
           "AgentBaseUrl": "",
           "PreferAgent": true,
@@ -244,7 +244,7 @@ Replace every `C:\path\to` placeholder with the local installation path, and
 choose names/ports that match the host. The `C:\Tools` and `C:\Windows\Temp`
 values in the example are the built-in guest defaults, not host paths. Add more
 entries under `Instances` for additional VMs; each VM keeps its own credentials,
-KDNET port/key, guest ports, snapshot policy, and timeout overrides.
+KDNET port/key, guest agent port, snapshot policy, and timeout overrides.
 
 Key fields:
 
@@ -258,8 +258,6 @@ Key fields:
 | `Headless` | Default false (GUI). GUI preserves the Workstation tab |
 | `RestoreTab` | Reopen this VM's Workstation tab after snapshot operations. Default true |
 | `Kdnet` | Per-VM KDNET port and key; kernel debugging is KDNET-only |
-| `Frida` | Per-VM Frida port/server path (Frida integration not yet implemented) |
-| `Guest.DbgsrvPort` | Per-VM guest dbgsrv port (dbgsrv integration not yet implemented) |
 | `Guest.AgentPort` | in-guest HTTP agent port (default 24447) |
 | `Guest.AgentBaseUrl` | Explicit agent URL; empty means resolve from the guest IP |
 | `Guest.PreferAgent` | Allow the agent fast path. Default true |
@@ -407,7 +405,9 @@ The agent is the preferred fast path; VIX remains the portable fallback.
 ## User-mode debugging (x64dbg + x64dbg-mcp)
 
 This server does not implement a debugger. It manages the prerequisites for
-x64dbg-mcp inside the guest and proxies MCP calls to it.
+x64dbg-mcp inside the guest and proxies MCP calls to it. User-mode debugging is
+x64dbg-mcp only; Frida and dbgsrv are intentionally not integrated because their
+measured throughput was lower and x64dbg is a functional superset.
 
 Requirements:
 
@@ -683,85 +683,34 @@ src/guest/          jobs, VIX execution, HTTP agent client
 src/umd/            x64dbg dependency chain and x64dbg-mcp proxy
 src/kd/             KDNET preflight, DbgEng worker, manager
 scripts/            smoke harness
-docs/               phase research notes
+docs/               language documentation
 ```
 
-## Verification performed (2026-11-20)
+## Verification
 
-- 72 Rust unit tests pass (67 server, 5 worker); `cargo clippy --all-targets --
-  -D warnings` and `cargo fmt --check` are clean.
-- MCP stdio end-to-end: 29 tools registered; state, list, select verified.
-- Kernel debugging live test on Win11_x64_LTSC (KDNET 50010, DbgEng 10.0.26100):
-  - preflight verified the UDP port, guest BCD debugtype/hostip/port, and key
-    fingerprint without printing the key
-  - attach stopped at the initial break; `vertarget`, `!process 0 0`, `dx`,
-    breakpoint set/list/hit/delete, `k`, `r`, step, break, continue, and
-    disconnect all succeeded
-  - `kd_wait_for_event` timeout left the target running; `kd_execute` refused
-    while running and worked after `kd_control action=break`
-  - guest commands were refused while frozen and succeeded after continue; a
-    guest command succeeded after disconnect, confirming the target was never
-    left frozen
-  - an unresolved breakpoint expression was rejected without losing the session;
-    private `nt` symbols loaded from the configured server/cache
-  - DbgEng dot-command pass: `.sympath`, `.extpath`, `.chain`, `.lastevent`,
-    `.bugcheck`, `.time`, `.effmach`, `.srcpath`, `.context`, `.frame`,
-    `.exr -1`, `.scriptproviders`, `.scriptlist`, `.symopt`, `.outmask`,
-    `.trap`, `.process`, `.echo`, and `.reload /f nt` all executed; a JavaScript
-    file loaded and unloaded through `.scriptload`/`.scriptunload`, and
-    `lm m nt` confirmed the private PDB
-- Multi-monitor screenshot test with Workstation on a 150% DPI secondary
-  monitor: guest capture produced the full 2558x1272 framebuffer; a non-DPI-aware
-  host PrintWindow produced a cropped 1721x975 image; per-monitor-v2 awareness
-  produced the complete 2582x1462 Workstation window. The MCP screenshot smoke
-  selected the host-secondary path and saved the full PNG.
-- User-mode debugging on Win10_x64_22h2_sep (plugin build exposing 80 tools):
-  - first run deployed the host x64dbg tree to `C:\Tools\x64dbg`, created the
-    three `C:\Tools` symlinks, wrote `0.0.0.0` configs (32-hex tokens), added
-    firewall rules, and launched x64dbg through interactive VIX
-  - x64 and x86 sessions both verified: `umd_list_tools`, `GetDebugState`,
-    `Echo`, `LoadBinary` (notepad and SysWOW64 notepad), `StopDebug`
-  - a fresh server process discovered and authenticated to the already-running
-    listener using its `mcp_config.json` token, without deploying again
-  - `LaunchMode=system` launched x64dbg through WMI; the process survived the
-    agent job and was verified as `NT AUTHORITY\SYSTEM`
-  - guest temp artifacts were removed; both configs showed
-    `IpAddress=0.0.0.0`, correct ports, `AutoStart=true`, and 32-character tokens
-- Phase 1/2 verification below remains valid.
-- Lifecycle on Win10_x64_22H2: GUI start, Tools running, pause, resume, hard
-  restart, hard stop.
-- Offline encrypted snapshot create/list/restore/delete; temporary snapshots
-  cleaned up, `last_good` preserved.
-- Tab closure reproduced for offline snapshot create/delete; automatic
-  `vmware.exe <vmx>` reopen verified (no power-on, no duplicate tabs).
-- 6-second boot-phase screenshot: guest capture failed with the anonymous guest
-  error; host fallback captured the Workstation login screen.
-- Empty-password policy verified on Win10_x64_22h2_sep: guest captureScreen and
-  runProgramInGuest whoami/hostname succeed with `-gp ""`.
-- Guest dual-channel smoke:
-  - agent backend: identity `nt authority\system`; sync/multi-line/quoted/cwd/
-    non-zero exit, async ping, cancel, timeout with partial output, upload,
-    download, overwrite=false refusal, job list
-  - forced VIX: identity `f8fq` (VIX guest user); sync commands and file
-    upload/download verified
-  - VIX cleanup leaves no `ntwork-mcp-*` temp files; agent batch cleanup leaves
-    no `ntwork-mcp-a-*` files
-- Parallel execution: four async agent PowerShell jobs (6 s sleep each) were all
-  observed running concurrently and finished about 6.8 s after the first
-  submission, rather than ~24 s serialized.
-- Chinese output encoding: agent PowerShell and cmd output are correct; VIX
-  PowerShell output is correct after encoding VIX batch files in the guest ANSI
-  code page (cmd reads batch files with the console code page). UTF-16 BOM output
-  is also decoded.
-- Tools + 15 s desktop settle then immediate screenshot succeeded through guest
-  capture.
+- Unit tests and lint checks pass: 72 tests, `clippy -D warnings`, `fmt --check`.
+- MCP stdio: 29 tools registered; state, list, select, and tool discovery verified.
+- Guest operations: both backends, identity reporting, sync/async jobs,
+  timeout/cancel, file upload/download, and cleanup verified on Windows 10/11
+  test guests.
+- VM lifecycle and snapshots: GUI start, Tools/desktop settle, pause/resume,
+  restart/stop, offline encrypted snapshot create/list/restore/delete, and tab
+  reopen verified.
+- User-mode debugging: x64dbg deployment, token reuse, x64/x86 tool forwarding,
+  and interactive/SYSTEM launch verified.
+- Kernel debugging: KDNET preflight, initial break, breakpoint management,
+  timeout semantics, guest-operation guard, symbol loading, extensions/JS,
+  command execution, and real bugcheck analysis verified.
+- Screenshots: guest capture, host Workstation capture, mixed-DPI secondary
+  monitor handling, and backend fallback verified.
+- Guest authentication, Chinese output encoding, and concurrent agent jobs
+  verified on the lab guests.
 
 ## Roadmap
 
-- Phase 5: guest process listing/kill, richer file/directory tools,
-  Frida/dbgsrv/TTD integration, and host-side boot recovery automation
-  (screenshot exists; add targeted mouse/keyboard actions for Startup Repair,
-  BSOD, and login screens).
+- Planned: guest process listing/kill, richer file/directory tools, TTD
+  integration, and host-side boot recovery automation (screenshots exist; add
+  targeted mouse/keyboard actions for Startup Repair, BSOD, and login screens).
 - Kernel debugging follow-ups: native wrappers for selected DbgEng operations,
   additional WinDbgX extension parity, token/session prewarming, and dump-file
   targets.

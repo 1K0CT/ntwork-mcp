@@ -2,16 +2,16 @@
 
 ## What this is
 
-A Rust replacement for windbg-mcp's VM-control and guest-execution layers. Phase 4
-(current) covers the full VM lifecycle, snapshots, boot health/screenshots, guest
-command execution with jobs, host/guest file transfer, user-mode debugging
-forwarded to x64dbg + x64dbg-mcp, and KDNET kernel debugging through an isolated
-DbgEng worker. Kernel debugging is KDNET-only, and this project never implements a
+A Rust replacement for windbg-mcp's VM-control and guest-execution layers. It
+covers the full VM lifecycle, snapshots, boot health/screenshots, guest command
+execution with jobs, host/guest file transfer, user-mode debugging forwarded to
+x64dbg + x64dbg-mcp, and KDNET kernel debugging through an isolated DbgEng
+worker. Kernel debugging is KDNET-only, and this project never implements a
 debugger itself.
 
-Reference implementation: `..\windbg-mcp` (C#/.NET 8). Guest agent reference:
-`..\slavecomputer` (Go HTTP agent). User-mode debugger: `..\x64dbg` with the MCP
-plugin; plugin source: `..\x64dbg-mcp-server` (Zig). Kernel DbgEng reference:
+Reference implementation: [windbg-mcp](https://github.com/memoryforensics1/windbg-mcp) (C#/.NET 8). Guest agent reference:
+`..\slavecomputer` (Go HTTP agent). User-mode debugger: [x64dbg](https://x64dbg.com/) with the MCP
+plugin; plugin source: [x64dbg-mcp](https://github.com/duty1g/x64dbg-mcp-server) (Zig). Kernel DbgEng reference:
 `dbgscope` (https://github.com/glslang/dbgscope; Rust DbgEng wrapper and KDNET
 attach notes).
 
@@ -90,7 +90,7 @@ src/
   token, launch mode), and `KernelDebug` (EnginePath, ExtensionPath, SymbolPath,
   Scripts, timeouts, preflight flags).
 - **Per-VM resources must stay per-VM**: credentials, Headless, RestoreTab,
-  Kdnet port/key, Frida, Guest ports/agent URL/TempDir, snapshot policy, timeout
+  Kdnet port/key, guest agent port/URL/TempDir, snapshot policy, timeout
   overrides.
 - `UserModeDebug` and `KernelDebug` are intentionally global: each is one host
   debugger tree/symbol cache plus a VM-independent launch policy. Do not move
@@ -205,7 +205,9 @@ avoid Windows quoting pitfalls; it usually runs as SYSTEM.
 `UmdManager` owns an `ensure_lock` (serializes deploy/launch), a session map keyed
 by `<vmx>|<arch>`, and a no-proxy reqwest client for x64dbg-mcp. A session stores
 the guest IP, port, token, debugger exe path, and source. Tokens stay in memory
-only.
+only. User-mode debugging is x64dbg-mcp only: Frida and dbgsrv are intentionally
+excluded because their measured throughput was lower and x64dbg is a functional
+superset. Do not add Frida/dbgsrv configuration or tools.
 
 `umd_ensure` order: reuse a listener on guest 9094/9095 (read the token from
 `mcp_config.json` next to the running exe) -> find a debugger under
@@ -311,7 +313,7 @@ reported, never enabled. `Delete`/`enable`/`disable` require a frozen target.
 - The agent's job object kills child processes when the job closes, so direct
   agent-launched x64dbg dies. WMI `Win32_Process.Create` creates a detached SYSTEM
   process; verified owner `NT AUTHORITY\SYSTEM` and survives the job.
-- Interactive VIX launch worked on Win10_x64_22h2_sep (empty guest password), and
+- Interactive VIX launch worked on a Windows 10 test guest (empty guest password), and
   both architectures bound successfully. A pending consent.exe indicates UAC; do
   not launch a duplicate.
 - x64dbg loads plugins from `<exe_dir>\plugins`. The deployed symlinks under
@@ -354,7 +356,6 @@ reported, never enabled. `Delete`/`enable`/`disable` require a frozen target.
   "zoomed" image. Set `SetThreadDpiAwarenessContext(PER_MONITOR_AWARE_V2)` around
   the capture. `PrintWindow` on the VMware `MKSEmbedded` child returns false;
   top-level `PrintWindow(PW_RENDERFULLCONTENT)` works after the DPI fix.
-  See `docs/screenshot-multimonitor.md`.
 - Agent HTTP health is fast with a persistent, no-proxy reqwest client; first
   connection can be slow. Agent URL = AgentBaseUrl or guest IP + AgentPort;
   health/URL caches are short-lived and fall back to VIX in auto mode.
@@ -387,42 +388,14 @@ command/transfer.
 
 ## Verification snapshot
 
-72 unit tests (67 server + 5 worker) + clippy/fmt clean. Live tests: GUI
-lifecycle loop; offline
-encrypted snapshot create/list/restore/delete; tab reopen; 6-second boot-phase
-host fallback screenshot; desktop screenshot after Tools+settle; empty-password
-policy on Win10_x64_22h2_sep (guest captureScreen + runProgramInGuest);
-dual-channel guest smoke on the same VM: agent identity nt authority\system,
-sync/multi-line/quoted/cwd/non-zero exit, async ping, cancel, timeout with
-partial output, upload/download, overwrite=false, job list; forced VIX identity
-f8fq with sync commands and file transfers; no leftover guest temp files.
-Parallel test: four async agent PowerShell jobs (6 s sleep) all ran concurrently
-and completed ~6.8 s after the first submission. Chinese test: agent PowerShell/
-cmd output correct; VIX PowerShell correct after ACP batch encoding.
-
-User-mode debugging live test on Win10_x64_22h2_sep (plugin exposes 80 tools):
-first-run host deployment to C:\Tools\x64dbg, 3 symlinks, 0.0.0.0 configs with
-32-hex tokens, firewall rules, interactive VIX launch; x64 and x86 both forwarded
-list/GetDebugState/Echo/LoadBinary/StopDebug; fresh-process reuse of the running
-listener via mcp_config.json; LaunchMode=system via WMI verified as
-NT AUTHORITY\SYSTEM and surviving the agent job; no guest temp leftovers.
-
-Kernel debugging live test on Win11_x64_LTSC (KDNET 50010, DbgEng 10.0.26100):
-MCP `kd-smoke` verified preflight (UDP owner/bind, guest BCD port/hostip/key
-fingerprint), attach to initial break, vertarget, !process 0 0, dx, breakpoint
-set/list/hit/delete, k, r, step, break/continue, wait timeout leaving the target
-running, guest-command refusal while frozen, unresolved-breakpoint rejection
-without session loss, disconnect, and guest liveness. A broken zero-byte nt PDB
-cache entry caused export-only symbols; moving it made DbgEng load the private
-PDB.
-
-Screenshot live test with Workstation maximized on a 150% DPI secondary monitor:
-guest capture produced the full 2558x1272 framebuffer; host PrintWindow without
-a DPI context produced a cropped 1721x975 image; after per-monitor-v2 awareness
-the host capture was the complete 2582x1462 window. The debug MCP `screenshot`
-smoke selected `host Workstation window (secondary monitor)` and saved the full
-PNG. Guest fallback remains for host-capture failures. See
-`docs/screenshot-multimonitor.md`.
+72 unit tests (67 server + 5 worker) + clippy/fmt clean. Live tests cover VM
+lifecycle, offline encrypted snapshots, tab reopen, boot/login screenshots,
+dual-channel guest execution and identity reporting, file transfer, empty-password
+guest access, Chinese output encoding, concurrent agent jobs, x64dbg user-mode
+debugging (deployment, token reuse, x64/x86 forwarding, SYSTEM launch), KDNET
+kernel debugging (preflight, initial break, breakpoints, wait timeout, guest-op
+guard, symbols, extensions/JS, real bugcheck analysis), and mixed-DPI
+secondary-monitor screenshots with backend fallback.
 
 ## Tool catalog (29)
 
@@ -434,11 +407,11 @@ PNG. Guest fallback remains for host-capture failures. See
 `umd_call`, `kd_status`, `kd_connect`, `kd_disconnect`, `kd_control`,
 `kd_execute`, `kd_wait_for_event`, `kd_breakpoint`.
 
-## Phase 5 notes
+## Future work
 
-Guest process list/kill, richer directory/file operations, Frida/dbgsrv/TTD
-integration, and host-side boot recovery automation (screenshots exist; add
-targeted mouse/keyboard actions for Startup Repair, BSOD, and login screens).
+Guest process list/kill, richer directory/file operations, TTD integration, and
+host-side boot recovery automation (screenshots exist; add targeted mouse/keyboard
+actions for Startup Repair, BSOD, and login screens).
 For kernel debugging, consider native wrappers for selected DbgEng operations,
 more WinDbgX extension parity, token/session prewarming, and dump-file targets.
 For UMD, consider native wrappers for a selected subset of x64dbg tools, an
@@ -446,7 +419,5 @@ explicit debugger stop/restart helper, token rotation and session prewarming.
 Keep per-VM resources per VM, and preserve backend/identity reporting for guest
 operations.
 
-Phase 3.5 research is in `docs/phase4-kdnet-research.md`: KDNET-only transport,
-UDP/BCD port preflight, authoritative kernel break state and guest-op guard,
-DbgEng worker/event-pump design, breakpoints/output callbacks, and WinDbgX
-Extension Gallery/JS integration options.
+Development-only design and process notes are kept in the ignored local `logs/`
+tree; do not commit them or other documents containing host-specific details.

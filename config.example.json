@@ -15,12 +15,7 @@
           "Port": 50000,
           "Key": "your.win11.kdnet.key.here"
         },
-        "Frida": {
-          "Port": 27042,
-          "ServerPath": "C:\\Tools\\frida-server.exe"
-        },
         "Guest": {
-          "DbgsrvPort": 5064,
           "AgentPort": 24447,
           "AgentBaseUrl": "",
           "PreferAgent": true,
@@ -52,12 +47,7 @@
           "Port": 50001,
           "Key": "your.win10.kdnet.key.here"
         },
-        "Frida": {
-          "Port": 27042,
-          "ServerPath": "C:\\Tools\\frida-server.exe"
-        },
         "Guest": {
-          "DbgsrvPort": 5064,
           "AgentPort": 24447,
           "AgentBaseUrl": "",
           "PreferAgent": true,

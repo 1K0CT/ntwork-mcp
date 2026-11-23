@@ -1,11 +1,13 @@
 # ntwork-mcp
 
+[English](../README.md) | [简体中文](README.zh-CN.md)
+
 基于 Rust 的 VMware Workstation MCP 服务器，作为 [windbg-mcp](https://github.com/memoryforensics1/windbg-mcp)
 虚拟机控制与客机执行层的优化替代。它将 VM 生命周期、客机操作、用户态调试和
 KDNET 内核调试统一暴露为 MCP 工具，供 Claude Code 等 MCP 客户端驱动实验环境。
 
-**第四阶段初始版本（v0.1.0）。** 覆盖生命周期、快照、客机命令执行、宿主机/客机
-文件互传、通过 x64dbg + x64dbg-mcp 转发的用户态调试，以及基于 KDNET 的内核调试。
+**初始版本（v0.1.0）。** 覆盖生命周期、快照、客机命令执行、宿主机/客机文件互传、
+通过 x64dbg + x64dbg-mcp 转发的用户态调试，以及基于 KDNET 的内核调试。
 内核调试只使用 KDNET；本项目本身不实现调试器，用户态调试由 Guest 内的
 x64dbg-mcp 承担，内核会话由独立 `ntwork-kd-worker.exe` 持有 DbgEng。
 
@@ -163,9 +165,7 @@ kd_control continue -> kd_disconnect
         "Headless": false,
         "RestoreTab": true,
         "Kdnet": { "Port": 50000, "Key": "..." },
-        "Frida": { "Port": 27042, "ServerPath": "C:\\Tools\\frida-server.exe" },
         "Guest": {
-          "DbgsrvPort": 5064,
           "AgentPort": 24447,
           "AgentBaseUrl": "",
           "PreferAgent": true,
@@ -227,7 +227,7 @@ kd_control continue -> kd_disconnect
 
 请将示例中的所有 `C:\path\to` 替换为本机安装路径，并按实际 VM 修改名称与端口；`C:\Tools` 与
 `C:\Windows\Temp` 是 Guest 内置默认值，不是宿主机路径。更多 VM 直接追加到 `Instances`，
-每台 VM 各自保留凭据、KDNET 端口/key、Guest 端口、快照策略与超时覆盖。
+每台 VM 各自保留凭据、KDNET 端口/key、Guest Agent 端口、快照策略与超时覆盖。
 
 关键字段：
 
@@ -241,12 +241,10 @@ kd_control continue -> kd_disconnect
 | `Headless` | 默认 false（GUI），保留 Workstation 标签页 |
 | `RestoreTab` | 快照操作后自动恢复标签页，默认 true |
 | `Kdnet` | 每 VM 的 KDNET 端口与 key；内核调试只使用 KDNET |
-| `Frida` | 每 VM Frida 端口/路径（Frida 集成尚未实现） |
 | `Guest.AgentPort` | Guest HTTP Agent 端口（默认 24447） |
 | `Guest.AgentBaseUrl` | 显式 Agent URL；为空时通过 Guest IP 自动解析 |
 | `Guest.PreferAgent` | 是否允许 Agent 快速路径，默认 true |
 | `Guest.TempDir` | 命令批处理使用的 Guest 临时目录，默认 `C:\Windows\Temp`；不能含空格 |
-| `Guest.DbgsrvPort` | 每 VM dbgsrv 端口（dbgsrv 集成尚未实现） |
 | `Snapshots` | 每 VM 快照策略，缺省继承全局 `Security`；保护名单取并集 |
 | `Timeouts` | 每 VM 超时覆盖，缺省继承全局 `Timeouts` |
 | `ToolsWaitSeconds` | 启动/重启后等待 Tools 的上限 |
@@ -359,7 +357,9 @@ Agent 是首选快速路径，VIX 是可移植的回退方案。
 
 ## 用户态调试（x64dbg + x64dbg-mcp）
 
-本项目不实现调试器，只负责 Guest 内 x64dbg-mcp 的前置依赖与 MCP 转发。
+本项目不实现调试器，只负责 Guest 内 x64dbg-mcp 的前置依赖与 MCP 转发。用户态调试仅使用
+x64dbg-mcp；Frida 与 dbgsrv 经测试吞吐量低于 x64dbg-mcp，且 x64dbg 是其功能超集，因此不纳入
+后续开发。
 
 前置条件：
 
@@ -539,44 +539,26 @@ src/guest/          任务、VIX 执行、HTTP Agent 客户端
 src/umd/            x64dbg 依赖链与 x64dbg-mcp 代理
 src/kd/             KDNET 预检、DbgEng worker、管理器
 scripts/            冒烟测试脚本
-docs/               阶段研究文档
+docs/               多语言文档
 ```
 
-## 已验证（2026-11-20）
+## 已验证
 
-- 72 个 Rust 单元测试通过（服务器 67、worker 5）；`clippy -D warnings`、`fmt --check` 通过。
-- MCP stdio：29 个工具注册；状态、列表、选择正常。
-- `Win11_x64_LTSC` 内核调试实测（KDNET 50010、DbgEng 10.0.26100）：
-  - 预检确认 UDP 端口、客机 BCD debugtype/hostip/port 与 key 指纹一致，且未输出 key
-  - 连接后停在初始断点；`vertarget`、`!process 0 0`、`dx`、断点设置/列出/命中/删除、`k`、`r`、单步、break、continue、断连均成功
-  - `kd_wait_for_event` 超时后目标继续运行；running 时 `kd_execute` 被拒绝，break 后可用
-  - 内核冻结时客机命令被拒绝，continue 后恢复；断连后客机命令成功，确认目标未被留在冻结状态
-  - 未解析断点表达式被拒绝且会话保持；`nt` 私有符号可从配置的缓存/符号服务器加载
-  - DbgEng 点命令验证：`.sympath`、`.extpath`、`.chain`、`.lastevent`、`.bugcheck`、`.time`、`.effmach`、`.srcpath`、`.context`、`.frame`、`.exr -1`、`.scriptproviders`、`.scriptlist`、`.symopt`、`.outmask`、`.trap`、`.process`、`.echo`、`.reload /f nt` 均正常；JavaScript 文件可通过 `.scriptload`/`.scriptunload` 加载/卸载，`lm m nt` 确认私有 PDB
-- 多显示器截图实测（Workstation 位于 150% DPI 副屏）：Guest 截图为完整 2558x1272 帧缓冲；非 DPI 感知的宿主机 PrintWindow 得到 1721x975 裁剪图；per-monitor-v2 感知后得到完整 2582x1462 Workstation 窗口。MCP screenshot smoke 选择宿主机副屏路径并保存完整 PNG。
-- `Win10_x64_22h2_sep` 用户态调试（实测插件提供 80 个工具）：
-  - 首次将宿主机 x64dbg 整树部署到 `C:\Tools\x64dbg`，创建 3 个 `C:\Tools` 符号链接，写入 `0.0.0.0` 配置（32 位 token），添加防火墙规则，并通过 VIX 交互启动 x64dbg
-  - x64 与 x86 均验证：`umd_list_tools`、`GetDebugState`、`Echo`、`LoadBinary`（notepad 与 SysWOW64 notepad）、`StopDebug`
-  - 新 MCP 进程无需重新部署，能从运行中实例的 `mcp_config.json` 读取 token 并直接复用
-  - `LaunchMode=system` 通过 WMI 启动 x64dbg；进程在 Agent job 结束后仍存活，所有者验证为 `NT AUTHORITY\SYSTEM`
-  - Guest 临时文件无残留；两个配置均为 `IpAddress=0.0.0.0`、端口正确、`AutoStart=true`、token 长度 32
-- 第一/二阶段验证记录仍然有效。
-- `Win10_x64_22H2` 生命周期：GUI 启动、Tools running、暂停、恢复、hard 重启、hard 关机。
-- 关机加密 VM 快照闭环；临时快照清理，`last_good` 保留。
-- 快照创建/删除导致标签页关闭已复现；自动恢复验证成功。
-- 启动后 6 秒截图：Guest 失败，宿主机窗口 fallback 成功（登录界面）。
-- `Win10_x64_22h2_sep` 空密码策略验证：Guest captureScreen 与 runProgramInGuest whoami/hostname 成功。
-- Guest 双通道冒烟：
-  - Agent：身份 `nt authority\system`；同步/多行/引号/cwd/非零退出、异步 ping、取消、超时部分输出、上传、下载、overwrite=false、任务列表
-  - 强制 VIX：身份 `f8fq`（VIX Guest 用户）；同步命令与文件上传/下载验证
-  - VIX/Agent 临时文件清理无残留
-- 并行验证：4 个 Agent PowerShell 异步任务（各 sleep 6 秒）同时处于 running，全部在首次提交后约 6.8 秒完成，而非串行约 24 秒。
-- 中文编码：Agent 的 PowerShell/cmd 中文输出正确；VIX PowerShell 在批处理按 Guest ANSI 代码页编码后输出正确（cmd 按控制台代码页读取批处理）；UTF-16 BOM 输出也能正确解码。
-- Tools + 15 秒桌面稳定等待后立即截图成功。
+- 单元测试与静态检查通过：72 个测试、`clippy -D warnings`、`fmt --check`。
+- MCP stdio：29 个工具注册；状态、列表、选择与工具发现正常。
+- Guest 操作：双通道、执行身份、同步/异步任务、超时/取消、文件上传下载与清理已在
+  Windows 10/11 测试客机验证。
+- VM 生命周期与快照：GUI 启动、Tools/桌面就绪、暂停/恢复、重启/关机、离线加密快照
+  创建/列出/恢复/删除以及标签页恢复验证。
+- 用户态调试：x64dbg 部署、token 复用、x64/x86 工具转发、交互式/SYSTEM 启动验证。
+- 内核调试：KDNET 预检、初始断点、断点管理、超时语义、客机操作保护、符号加载、
+  扩展/JS、命令执行与真实 bugcheck 分析验证。
+- 截图：Guest 截图、宿主机 Workstation 截图、混合 DPI 副屏与后端回退验证。
+- 客机认证、中文输出编码与 Agent 并发任务已在实验客机验证。
 
 ## 路线图
 
-- 第五阶段：Guest 进程列表/终止、更丰富的文件/目录工具、Frida/dbgsrv/TTD 集成，以及启动故障的宿主机自动恢复（已有截图；增加针对自动修复、BSOD、登录界面的定向鼠标/键盘操作）。
+- 计划：Guest 进程列表/终止、更丰富的文件/目录工具、TTD 集成，以及启动故障的宿主机自动恢复（已有截图；增加针对自动修复、BSOD、登录界面的定向鼠标/键盘操作）。
 - 内核调试后续：为部分 DbgEng 操作提供原生包装、补充 WinDbgX 扩展兼容、token/会话预热，以及 dump 文件目标。
 - 用户态调试后续：将部分 x64dbg-mcp 工具暴露为原生 MCP 工具、增加显式停止/重启调试器的工具、改进 token 轮换与多 VM 会话预热。
 - 可选：在既无 Agent 又无法使用 VIX 认证的环境自动部署 Rust Guest Helper。

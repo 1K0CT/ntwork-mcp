@@ -436,8 +436,8 @@ impl NtworkServer {
         name = "get_system_state",
         annotations(read_only_hint = true),
         description = "Full state overview: active VM, power state, VMware Tools, per-VM \
-                       resources (KDNET/Frida/guest ports/snapshot policy/timeouts), and configured \
-                       VMs. Always safe to call. Use it whenever the current state is unclear."
+                       resources (KDNET/guest port/snapshot policy/timeouts), and configured VMs. \
+                       Always safe to call. Use it whenever the current state is unclear."
     )]
     async fn get_system_state(&self) -> String {
         let mut text = self.controller.system_state_text().await;
@@ -682,8 +682,8 @@ impl NtworkServer {
         name = "vm_list",
         annotations(read_only_hint = true),
         description = "List every VM configured under Vm:Instances with its power state, active \
-                       marker, guest account, per-VM agent ports, KDNET/Frida ports, headless \
-                       default, and snapshot policy. Read-only. Use vm_select to switch target."
+                       marker, guest account, agent port, KDNET port, headless default, and snapshot \
+                       policy. Read-only. Use vm_select to switch target."
     )]
     async fn vm_list(&self) -> String {
         let mut out = self.controller.vm_list_text().await;
@@ -708,8 +708,9 @@ impl NtworkServer {
     #[tool(
         name = "vm_set_target",
         description = "Switch to an arbitrary .vmx path that may not be in Vm:Instances. Validates \
-                       that the file exists. Per-VM settings (credentials, guest ports, snapshot \
-                       policy, timeouts) are inherited from a configured instance with the same \
+                       that the file exists. Per-VM settings (credentials, guest agent settings, \
+                       snapshot policy, timeouts) are inherited from a configured instance with the \
+                       same \
                        path when available; explicit arguments override them. Prefer vm_select for \
                        configured VMs."
     )]
@@ -1147,7 +1148,7 @@ impl ServerHandler for NtworkServer {
 
 fn build_instructions(config: &AppConfig) -> String {
     let mut out = String::new();
-    out.push_str("# ntwork-mcp — VMware Workstation VM control (phase 4)\n\n");
+    out.push_str("# ntwork-mcp — VMware Workstation VM control\n\n");
     out.push_str(
         "This server manages VM lifecycle, snapshots, guest command execution, host/guest file \
          transfer, user-mode debugging through x64dbg + x64dbg-mcp, and kernel debugging over \
@@ -1180,18 +1181,13 @@ fn build_instructions(config: &AppConfig) -> String {
                     }
                 })
                 .unwrap_or_else(|| "KDNET not configured".to_string());
-            let frida = vm
-                .frida
-                .as_ref()
-                .map(|f| format!("Frida port {}", f.port))
-                .unwrap_or_else(|| "Frida not configured".to_string());
             let snapshot = if policy.default_snapshot_name.is_empty() {
                 "no known-good snapshot".to_string()
             } else {
                 format!("known-good snapshot \"{}\"", policy.default_snapshot_name)
             };
             out.push_str(&format!(
-                "- {}: {} | guest {} | agent port {} | {} | {} | {}\n",
+                "- {}: {} | guest {} | agent port {} | {} | {}\n",
                 vm.name,
                 vm.vmx_path,
                 if vm.guest_username.is_empty() {
@@ -1201,7 +1197,6 @@ fn build_instructions(config: &AppConfig) -> String {
                 },
                 guest.agent_port,
                 kdnet,
-                frida,
                 snapshot
             ));
         }

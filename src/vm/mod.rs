@@ -9,8 +9,8 @@ use tokio::sync::{Mutex, RwLock};
 use tracing::debug;
 
 use crate::config::{
-    AppConfig, FridaConfig, GuestConfig, KdnetConfig, SnapshotPolicy, TimeoutConfig,
-    VmInstanceConfig, expand_env_vars,
+    AppConfig, GuestConfig, KdnetConfig, SnapshotPolicy, TimeoutConfig, VmInstanceConfig,
+    expand_env_vars,
 };
 use crate::error::{VmError, is_encrypted_vm_auth_failure};
 use crate::vmrun::{VmrunClient, VmrunOutput};
@@ -39,7 +39,6 @@ pub struct ActiveVm {
     pub guest_password: String,
     pub headless: bool,
     pub kdnet: Option<KdnetConfig>,
-    pub frida: Option<FridaConfig>,
     pub guest: GuestConfig,
     pub snapshot_policy: SnapshotPolicy,
     pub timeouts: TimeoutConfig,
@@ -58,7 +57,6 @@ impl ActiveVm {
             guest_password: vm.guest_password.clone(),
             headless: vm.headless,
             kdnet: vm.kdnet.clone(),
-            frida: vm.frida.clone(),
             guest: vm.guest_settings(&config.guest),
             snapshot_policy: vm.snapshot_policy(&config.security),
             timeouts: vm.timeouts(&config.timeouts),
@@ -367,7 +365,6 @@ impl VmController {
                 guest_password: guest_password.unwrap_or_default(),
                 headless: false,
                 kdnet: None,
-                frida: None,
                 guest: self.config.guest.clone(),
                 snapshot_policy: SnapshotPolicy::from_global(&self.config.security),
                 timeouts: self.config.timeouts.clone(),
@@ -1581,7 +1578,7 @@ impl VmController {
             out.push('\n');
             out.push_str(&format!("      vmx: {}\n", vm.vmx_path));
             out.push_str(&format!(
-                "      guest: {}{} | agent port {} | dbgsrv port {}\n",
+                "      guest: {}{} | agent port {}\n",
                 if vm.guest_username.is_empty() {
                     "(user not set)"
                 } else {
@@ -1592,8 +1589,7 @@ impl VmController {
                     (true, false) => " | encrypted VM",
                     (true, true) => " | encrypted VM (VmPassword missing!)",
                 },
-                guest.agent_port,
-                guest.dbgsrv_port
+                guest.agent_port
             ));
             let kdnet = vm
                 .kdnet
@@ -1609,12 +1605,7 @@ impl VmController {
                     )
                 })
                 .unwrap_or_else(|| "not configured".to_string());
-            let frida = vm
-                .frida
-                .as_ref()
-                .map(|f| format!("port {}", f.port))
-                .unwrap_or_else(|| "not configured".to_string());
-            out.push_str(&format!("      kdnet: {kdnet} | frida: {frida}\n"));
+            out.push_str(&format!("      kdnet: {kdnet}\n"));
             out.push_str(&format!(
                 "      headless default: {} | snapshots: delete={}, protect-last={}, protected={}, \
                  default={}\n",
@@ -1663,9 +1654,8 @@ impl VmController {
         let mut out = String::new();
         out.push_str("# ntwork-mcp system state\n");
         out.push_str(
-            "Phase: 4 — VM lifecycle, snapshots, guest command/file operations, user-mode \
-             debugging through x64dbg + x64dbg-mcp, and KDNET kernel debugging through an \
-             isolated DbgEng worker.\n",
+            "VM lifecycle, snapshots, guest command/file operations, user-mode debugging through \
+             x64dbg + x64dbg-mcp, and KDNET kernel debugging through an isolated DbgEng worker.\n",
         );
         if let Some(path) = &self.config_path {
             out.push_str(&format!("Config: {}\n", path.display()));
@@ -1746,21 +1736,15 @@ impl VmController {
                         )
                     })
                     .unwrap_or_else(|| "not configured".to_string());
-                let frida = vm
-                    .frida
-                    .as_ref()
-                    .map(|f| format!("port {} (server: {})", f.port, f.server_path))
-                    .unwrap_or_else(|| "not configured".to_string());
-                out.push_str(&format!("  kdnet: {kdnet} | frida: {frida}\n"));
+                out.push_str(&format!("  kdnet: {kdnet}\n"));
                 out.push_str(&format!(
-                    "  guest: user={} | agent port={} | dbgsrv port={} | agent URL={}\n",
+                    "  guest: user={} | agent port={} | agent URL={}\n",
                     if vm.guest_username.is_empty() {
                         "(not set)"
                     } else {
                         vm.guest_username.as_str()
                     },
                     vm.guest.agent_port,
-                    vm.guest.dbgsrv_port,
                     if vm.guest.agent_base_url.is_empty() {
                         "auto (guest IP)".to_string()
                     } else {

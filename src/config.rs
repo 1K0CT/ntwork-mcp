@@ -7,13 +7,13 @@ use serde::Deserialize;
 /// Root config. Keeps windbg-mcp's appsettings.json section names so existing
 /// files load unchanged, while moving per-VM resources down to each instance:
 ///
-///   - credentials, headless mode, KDNET, Frida        (as in windbg-mcp)
-///   - guest agent ports / base URL                   (per VM; global = default)
+///   - credentials, headless mode, KDNET               (as in windbg-mcp)
+///   - guest agent port / base URL                    (per VM; global = default)
 ///   - snapshot policy (delete flag, protected names,
 ///     last-snapshot guard, known-good snapshot)      (per VM; global = default)
 ///   - operation timeouts                             (per VM override; global = default)
 ///
-/// Unknown sections (KernelDebug, Logging, ...) are ignored.
+/// Unknown sections (Logging, ...) are ignored.
 #[derive(Clone, Debug, Deserialize, Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct AppConfig {
@@ -160,12 +160,9 @@ pub struct VmInstanceConfig {
     /// intentional background/headless automation.
     #[serde(default)]
     pub headless: bool,
-    /// Reserved for kernel debugging (not implemented yet).
+    /// KDNET port/key for kernel debugging.
     #[serde(default)]
     pub kdnet: Option<KdnetConfig>,
-    /// Reserved for Frida integration (not implemented yet).
-    #[serde(default)]
-    pub frida: Option<FridaConfig>,
     /// Reopen this VM's Workstation tab after snapshot create/delete/restore.
     /// Workstation closes the tab for powered-off VM snapshot operations; the
     /// server re-opens it with `vmware.exe <vmx>` without powering the VM on.
@@ -192,30 +189,10 @@ pub struct KdnetConfig {
     pub key: String,
 }
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(rename_all = "PascalCase")]
-pub struct FridaConfig {
-    #[serde(default = "default_frida_port")]
-    pub port: u16,
-    #[serde(default = "default_frida_server_path")]
-    pub server_path: String,
-}
-
-impl Default for FridaConfig {
-    fn default() -> Self {
-        Self {
-            port: default_frida_port(),
-            server_path: default_frida_server_path(),
-        }
-    }
-}
-
 /// Resolved guest-agent settings for one VM.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct GuestConfig {
-    #[serde(default = "default_dbgsrv_port")]
-    pub dbgsrv_port: u16,
     #[serde(default = "default_agent_port")]
     pub agent_port: u16,
     #[serde(default)]
@@ -230,7 +207,6 @@ pub struct GuestConfig {
 impl Default for GuestConfig {
     fn default() -> Self {
         Self {
-            dbgsrv_port: default_dbgsrv_port(),
             agent_port: default_agent_port(),
             agent_base_url: String::new(),
             prefer_agent: true,
@@ -244,8 +220,6 @@ impl Default for GuestConfig {
 #[derive(Clone, Debug, Deserialize, Default)]
 #[serde(rename_all = "PascalCase")]
 pub struct GuestOverrides {
-    #[serde(default)]
-    pub dbgsrv_port: Option<u16>,
     #[serde(default)]
     pub agent_port: Option<u16>,
     #[serde(default)]
@@ -401,9 +375,6 @@ impl VmInstanceConfig {
     pub fn guest_settings(&self, global: &GuestConfig) -> GuestConfig {
         let mut resolved = global.clone();
         if let Some(overrides) = &self.guest {
-            if let Some(port) = overrides.dbgsrv_port {
-                resolved.dbgsrv_port = port;
-            }
             if let Some(port) = overrides.agent_port {
                 resolved.agent_port = port;
             }
@@ -679,18 +650,6 @@ fn default_true() -> bool {
     true
 }
 
-fn default_frida_port() -> u16 {
-    27042
-}
-
-fn default_frida_server_path() -> String {
-    r"C:\Tools\frida-server.exe".to_string()
-}
-
-fn default_dbgsrv_port() -> u16 {
-    5064
-}
-
 fn default_agent_port() -> u16 {
     24447
 }
@@ -741,7 +700,6 @@ mod tests {
                 "GuestPassword": "",
                 "Headless": true,
                 "Kdnet": { "Port": 50002, "Key": "abc" },
-                "Frida": { "Port": 27043 },
                 "Guest": { "AgentPort": 25555, "PreferAgent": false },
                 "Snapshots": {
                   "DeleteEnabled": true,
@@ -754,7 +712,7 @@ mod tests {
             ]
           },
           "Security": { "ProtectedSnapshots": ["global-known-good"] },
-          "Guest": { "AgentPort": 24447, "DbgsrvPort": 5064 },
+          "Guest": { "AgentPort": 24447 },
           "Timeouts": { "VmStartSeconds": 60, "VmStopSeconds": 45 },
           "KernelDebug": { "Transport": "kdnet" },
           "Logging": { "LogLevel": { "Default": "Information" } }
@@ -762,16 +720,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_windbg_mcp_style_config_with_per_vm_resources() {
+    fn parses_config_with_per_vm_resources() {
         let config = parse_config(sample()).unwrap();
         assert_eq!(config.vm.instances.len(), 2);
         assert_eq!(config.vm.default_vm, "Win11");
         assert_eq!(config.vm.resolve_default().unwrap().name, "Win11");
         assert_eq!(config.vm.instances[0].kdnet.as_ref().unwrap().port, 50002);
-        assert_eq!(
-            config.vm.instances[0].frida.as_ref().unwrap().server_path,
-            r"C:\Tools\frida-server.exe"
-        );
         assert!(!config.vm.instances[1].headless); // GUI default preserves the tab
         assert!(config.vm.instances[1].restore_tab); // default true
         assert_eq!(config.timeouts.vm_start_seconds, 60);
@@ -788,7 +742,6 @@ mod tests {
         let guest = win11.guest_settings(&config.guest);
         assert_eq!(guest.agent_port, 25555);
         assert!(!guest.prefer_agent);
-        assert_eq!(guest.dbgsrv_port, 5064); // inherited
 
         let policy = win11.snapshot_policy(&config.security);
         assert!(policy.delete_enabled);
