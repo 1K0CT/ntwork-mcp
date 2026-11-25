@@ -56,7 +56,9 @@ and `vm_select` after reconnecting.
 - image + base64 (screenshot JPEG preview)
 - uuid + chrono (guest job ids, UMD tokens/temp names, timestamps)
 - windows-sys (process enumeration, ACP decoding, PrintWindow capture, UDP owner table)
-- windows 0.62 + windows-core (DbgEng COM interfaces and `#[implement]` callbacks)
+- windows 0.62 + windows-core 0.62 (DbgEng COM interfaces and `#[implement]`
+  callbacks; the direct windows-core dependency must match the windows crate,
+  not the standalone 0.100 release)
 - libloading (load the configured dbgeng.dll instead of the System32 copy)
 - sha2 (KDNET key fingerprint; the key value is never printed)
 
@@ -111,10 +113,9 @@ src/
 - `Headless` defaults to **false** (GUI). `nogui` is opt-in via `headless=true`;
   headless starts lose the Workstation tab.
 - `RestoreTab` defaults to **true**. Offline snapshot create/delete closes the
-  Workstation tab. The controller only reopens it with `vmware.exe <vmx>` (no
-  `-x`) when the VM is already running; for a powered-off VM it deliberately
-  leaves the tab closed to avoid a Workstation-17 auto-start. Open the tab
-  manually when needed.
+  Workstation tab. Running VMs are focused with `vmware.exe <vmx>`; powered-off
+  VMs are reopened with `vmware.exe -t <vmx>`, which restores the tab without
+  triggering the Workstation-17 auto-start seen with a plain `<vmx>` open.
 - `GuestCommandSeconds` / `GuestFileTransferSeconds` are per-VM timeout overrides.
 - `Guest.TempDir` defaults to `C:\Windows\Temp` and must be space-free for the
   batch wrapper.
@@ -443,10 +444,10 @@ reported, never enabled. `Delete`/`enable`/`disable` require a frozen target.
   Newer Tools may still refuse; fallbacks: non-empty dedicated account or agent.
 - Encrypted running VM snapshots: VIX "Authentication for encrypted virtual
   machine failed"; stop, snapshot offline, start.
-- Offline snapshot/delete closes the Workstation tab. Workstation 17 has been
-  observed powering an offline VM on while reopening its snapshot tab with
-  `vmware.exe <vmx>`; do not reopen tabs for non-running VMs. The controller
-  leaves them closed; open manually if needed.
+- Offline snapshot/delete closes the Workstation tab. Reopening a powered-off
+  VM's tab with plain `vmware.exe <vmx>` powered the VM on; `vmware.exe -t
+  <vmx>` reopens it in the existing window without powering on. The controller
+  uses `-t` for non-running VMs and plain `<vmx>` for running VMs.
 - `vmrun captureScreen` needs guest auth; host PrintWindow fallback works during
   boot/login and is verified. On a secondary monitor with a different DPI, a
   non-DPI-aware caller gets a virtualized `GetWindowRect` (for example 1721x975)

@@ -1236,25 +1236,18 @@ impl VmController {
     }
 
     /// Workstation closes a powered-off VM's tab when vmrun mutates snapshots.
-    /// Re-open it with `vmware.exe <vmx>` (no `-x`) when the UI is running and
-    /// the per-VM `RestoreTab` option is set.
+    /// Re-open it with `vmware.exe` when the UI is running and the per-VM
+    /// `RestoreTab` option is set.
     ///
-    /// Do not reopen a tab for a non-running VM: Workstation 17 has been
-    /// observed to power an offline VM on while opening its snapshot tab, which
-    /// turns a requested offline snapshot/delete into an unexpected boot. The
-    /// caller can open the tab manually; power state correctness wins over tab
-    /// convenience here.
+    /// Workstation 17 has been observed powering an offline VM on when it opens
+    /// a previously closed tab with a plain `vmware.exe <vmx>`. Passing `-t`
+    /// (open in the existing Workstation window as a tab) restores the tab
+    /// without powering the VM on; that is the path used for non-running VMs.
     async fn focus_or_reopen_workstation_tab(&self, vm: &ActiveVm, respect_restore_setting: bool) {
         if respect_restore_setting && !vm.restore_tab {
             return;
         }
-        if self.power_state_for(&vm.vmx_path).await != VmPowerState::Running {
-            debug!(
-                vm = %vm.name,
-                "skipping Workstation tab reopen for a non-running VM to avoid an unexpected power-on"
-            );
-            return;
-        }
+        let was_running = self.power_state_for(&vm.vmx_path).await == VmPowerState::Running;
         if !is_process_running("vmware.exe") {
             return;
         }
@@ -1269,6 +1262,9 @@ impl VmController {
         // exits. No need to wait for it.
         let spawned = tokio::task::spawn_blocking(move || {
             let mut command = std::process::Command::new(&ui);
+            if !was_running {
+                command.arg("-t");
+            }
             command
                 .arg(&vmx)
                 .stdin(std::process::Stdio::null())

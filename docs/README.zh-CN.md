@@ -242,7 +242,7 @@ kd_control continue -> kd_disconnect
 | `VmPassword` | VM 加密密码（vmrun `-vp`），不是 Guest 密码 |
 | `GuestUsername` / `GuestPassword` | Guest 凭据；VIX 使用，Agent 路径忽略密码 |
 | `Headless` | 默认 false（GUI），保留 Workstation 标签页 |
-| `RestoreTab` | VM 运行时在快照操作后恢复标签页，默认 true |
+| `RestoreTab` | 快照操作后恢复标签页（关机 VM 使用 `-t`，保持关机），默认 true |
 | `Kdnet` | 每 VM 的 KDNET 端口与 key；内核调试只使用 KDNET |
 | `Guest.AgentPort` | Guest HTTP Agent 端口（默认 24447） |
 | `Guest.AgentBaseUrl` | 显式 Agent URL；为空时通过 Guest IP 自动解析 |
@@ -520,7 +520,7 @@ kd_execute command=".reload /f nt"
 
 `Headless` 默认 false，`vm_start` 默认 GUI，保留 Workstation 标签页；`headless=true` 仅用于后台自动化。
 
-关机状态下 `vm_snapshot_create` / `vm_snapshot_delete` 会关闭 Workstation 标签页。只有在 VM 已运行、Workstation 正在运行且该 VM `RestoreTab=true` 时，服务器才会用 `vmware.exe <vmx>`（不带 `-x`）重新聚焦/打开标签页。对于关机 VM，服务器会**故意保持标签页关闭**：已观察到 Workstation 17 在重新打开关机 VM 的快照标签页时意外启动 VM。需要时请手动用 `vmware.exe <vmx>` 打开；标签页聚焦是幂等的，不会产生重复标签。
+关机状态下 `vm_snapshot_create` / `vm_snapshot_delete` 会关闭 Workstation 标签页。当 Workstation 正在运行且该 VM `RestoreTab=true` 时，服务器会恢复标签页：运行中的 VM 用 `vmware.exe <vmx>` 聚焦已有标签页；关机 VM 用 `vmware.exe -t <vmx>` 在现有 Workstation 窗口中恢复标签页，且不会启动 VM。此前已观察到普通 `vmware.exe <vmx>` 会意外启动关机 VM，`-t` 路径可避免该问题。标签页聚焦是幂等的，不会产生重复标签。
 
 ### 启动健康、桌面稳定等待与截图
 

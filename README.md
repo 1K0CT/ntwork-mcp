@@ -260,7 +260,7 @@ Key fields:
 | `VmPassword` | VM encryption password (vmrun `-vp`), not the guest password |
 | `GuestUsername` / `GuestPassword` | Guest credentials; used by VIX and optional agent auth hints |
 | `Headless` | Default false (GUI). GUI preserves the Workstation tab |
-| `RestoreTab` | Reopen this VM's Workstation tab after snapshot operations when the VM is running. Default true |
+| `RestoreTab` | Reopen this VM's Workstation tab after snapshot operations (`-t` for a powered-off VM, so it stays off). Default true |
 | `Kdnet` | Per-VM KDNET port and key; kernel debugging is KDNET-only |
 | `Guest.AgentPort` | in-guest HTTP agent port (default 24447) |
 | `Guest.AgentBaseUrl` | Explicit agent URL; empty means resolve from the guest IP |
@@ -665,13 +665,13 @@ through `KernelDebug.Scripts` or load it explicitly with `kd_execute`.
 by this server keeps its VMware Workstation tab. `headless=true` is strictly
 opt-in for background automation.
 
-Offline snapshot create/delete closes the VM's Workstation tab. The server
-focuses or reopens the tab with `vmware.exe <vmx>` (no `-x`) only when the VM is
-already running, Workstation is running, and the VM's `RestoreTab` is true.
-For a powered-off VM the tab is deliberately left closed: Workstation 17 has
-been observed powering an offline VM on while reopening its snapshot tab. Open
-it manually with `vmware.exe <vmx>` when needed. Tab focus is idempotent and does
-not duplicate an existing tab.
+Offline snapshot create/delete closes the VM's Workstation tab. When Workstation
+is running and the VM's `RestoreTab` is true, the server reopens it: running VMs
+use `vmware.exe <vmx>` to focus the existing tab, while powered-off VMs use
+`vmware.exe -t <vmx>` to restore a tab without powering on. Plain
+`vmware.exe <vmx>` was observed powering an offline VM on in this situation;
+`-t` avoids that auto-start. Tab focus is idempotent and does not duplicate an
+existing tab.
 
 ### Boot health, desktop settle, and screenshots
 
