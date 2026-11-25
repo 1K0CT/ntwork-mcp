@@ -74,6 +74,99 @@ pub struct AgentSubmitResponse {
     pub job_id: String,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct AgentInputRequest {
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub button: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clicks: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_y: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repeat: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub amount: Option<i32>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AgentInputResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub session: u32,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub width: Option<i32>,
+    #[serde(default)]
+    pub height: Option<i32>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct ScreenMeta {
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub origin_x: i32,
+    #[serde(default)]
+    pub origin_y: i32,
+    #[serde(default)]
+    pub session: u32,
+    #[serde(default)]
+    pub dpi: u32,
+    #[serde(default)]
+    pub format: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub blank: bool,
+    #[serde(default)]
+    pub capture_ms: u64,
+    #[serde(default)]
+    pub window_title: String,
+    #[serde(default)]
+    pub window_class: String,
+    #[serde(default)]
+    pub process_id: u32,
+    #[serde(default)]
+    pub process_name: String,
+    #[serde(default)]
+    pub cursor_x: i32,
+    #[serde(default)]
+    pub cursor_y: i32,
+}
+
+#[derive(Clone, Debug)]
+pub struct AgentScreen {
+    pub image: Vec<u8>,
+    pub meta: ScreenMeta,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct AgentOutput {
     #[serde(default)]
@@ -140,6 +233,148 @@ impl AgentClient {
         };
         *self.identities.lock().await = Some((path, identity.clone()));
         identity
+    }
+
+    pub async fn refresh(&self, vm: &ActiveVm) {
+        let _ = vm;
+        *self.cached_url.lock().await = None;
+        *self.unavailable.lock().await = None;
+        *self.last_ok.lock().await = None;
+        *self.identities.lock().await = None;
+    }
+
+    /// Distinguish the self-contained ntwork agent from the older external
+    /// slavecomputer agent. Both speak the same command/file API.
+    pub async fn is_local_agent(&self, vm: &ActiveVm) -> bool {
+        let Some(base) = self.base_url(vm).await else {
+            return false;
+        };
+        let Ok(response) = self
+            .http
+            .get(format!("{base}/health"))
+            .timeout(HEALTH_TIMEOUT)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if !response.status().is_success() {
+            return false;
+        }
+        let body = response.text().await.unwrap_or_default();
+        body.contains("\"agent\":\"ntwork\"") || body.contains("\"agent\": \"ntwork\"")
+    }
+
+    pub async fn input(
+        &self,
+        vm: &ActiveVm,
+        request: &AgentInputRequest,
+    ) -> Result<AgentInputResponse, String> {
+        let base = self
+            .base_url(vm)
+            .await
+            .ok_or_else(|| "guest agent URL unavailable".to_string())?;
+        let extra_seconds = input_budget_ms(request) / 1000;
+        let response = self
+            .http
+            .post(format!("{base}/input"))
+            .json(request)
+            .timeout(Duration::from_secs(30 + extra_seconds.min(300)))
+            .send()
+            .await
+            .map_err(|err| format!("guest agent input request failed: {err}"))?;
+        let response = ensure_success(response).await?;
+        response
+            .json::<AgentInputResponse>()
+            .await
+            .map_err(|err| format!("invalid guest agent input response: {err}"))
+    }
+
+    pub async fn screenshot(&self, vm: &ActiveVm, format: &str) -> Result<AgentScreen, String> {
+        let base = self
+            .base_url(vm)
+            .await
+            .ok_or_else(|| "guest agent URL unavailable".to_string())?;
+        let format = if format.eq_ignore_ascii_case("png") {
+            "png"
+        } else {
+            "jpeg"
+        };
+        let response = self
+            .http
+            .get(format!("{base}/screenshot?format={format}&quality=85"))
+            .timeout(Duration::from_secs(45))
+            .send()
+            .await
+            .map_err(|err| format!("guest agent screenshot request failed: {err}"))?;
+        let response = ensure_success(response).await?;
+        let headers = response.headers().clone();
+        let mut meta = ScreenMeta {
+            width: header_u32(&headers, "x-ntwork-width"),
+            height: header_u32(&headers, "x-ntwork-height"),
+            origin_x: header_i32(&headers, "x-ntwork-origin-x"),
+            origin_y: header_i32(&headers, "x-ntwork-origin-y"),
+            session: header_u32(&headers, "x-ntwork-session"),
+            dpi: header_u32(&headers, "x-ntwork-dpi"),
+            format: header_string(&headers, "x-ntwork-format").unwrap_or_else(|| "png".to_string()),
+            blank: header_string(&headers, "x-ntwork-blank").as_deref() == Some("true"),
+            ..ScreenMeta::default()
+        };
+        let image = response
+            .bytes()
+            .await
+            .map_err(|err| format!("read guest agent screenshot: {err}"))?
+            .to_vec();
+        if image.is_empty() {
+            return Err("guest agent returned an empty screenshot".to_string());
+        }
+        meta.bytes = image.len() as u64;
+        if let Ok(full) = self.screen_meta(vm).await
+            && full.width == meta.width
+            && full.height == meta.height
+        {
+            meta = full;
+        }
+        Ok(AgentScreen { image, meta })
+    }
+
+    pub async fn screen_meta(&self, vm: &ActiveVm) -> Result<ScreenMeta, String> {
+        let base = self
+            .base_url(vm)
+            .await
+            .ok_or_else(|| "guest agent URL unavailable".to_string())?;
+        let response = self
+            .http
+            .get(format!("{base}/screen"))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+            .map_err(|err| format!("guest agent screen metadata request failed: {err}"))?;
+        let response = ensure_success(response).await?;
+        response
+            .json::<ScreenMeta>()
+            .await
+            .map_err(|err| format!("invalid guest agent screen metadata: {err}"))
+    }
+
+    pub async fn supports_screenshot(&self, vm: &ActiveVm) -> bool {
+        let Some(base) = self.base_url(vm).await else {
+            return false;
+        };
+        let Ok(response) = self
+            .http
+            .get(format!("{base}/health"))
+            .timeout(HEALTH_TIMEOUT)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if !response.status().is_success() {
+            return false;
+        }
+        let body = response.text().await.unwrap_or_default();
+        body.contains("\"screenshot\":true") || body.contains("\"screenshot\": true")
     }
 
     pub async fn is_available(&self, vm: &ActiveVm) -> bool {
@@ -516,6 +751,36 @@ impl AgentClient {
             .map_err(|err| format!("host download flush failed: {err}"))?;
         Ok(written)
     }
+}
+
+fn input_budget_ms(request: &AgentInputRequest) -> u64 {
+    let duration = request.duration_ms.unwrap_or(0);
+    let action = request.action.trim().to_ascii_lowercase();
+    let budget = match action.as_str() {
+        "key" => duration.saturating_mul(u64::from(request.repeat.unwrap_or(1))),
+        "drag" | "hold_key" | "wait" => duration,
+        _ => 0,
+    };
+    budget.min(300_000)
+}
+
+fn header_string(headers: &reqwest::header::HeaderMap, name: &str) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string)
+}
+
+fn header_u32(headers: &reqwest::header::HeaderMap, name: &str) -> u32 {
+    header_string(headers, name)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
+}
+
+fn header_i32(headers: &reqwest::header::HeaderMap, name: &str) -> i32 {
+    header_string(headers, name)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0)
 }
 
 async fn ensure_success(response: reqwest::Response) -> Result<reqwest::Response, String> {

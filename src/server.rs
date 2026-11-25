@@ -1,3 +1,4 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rmcp::{
@@ -11,7 +12,8 @@ use serde::Deserialize;
 
 use crate::config::AppConfig;
 use crate::error::VmError;
-use crate::guest::{BackendChoice, CommandReport, GuestManager};
+use crate::guest::agent::AgentInputRequest;
+use crate::guest::{BackendChoice, CommandReport, GuestManager, GuestScreen};
 use crate::kd::KernelDebugManager;
 use crate::umd::UmdManager;
 use crate::vm::{RestartMode, Screenshot, VmController};
@@ -80,6 +82,200 @@ fn image_block(shot: &Screenshot) -> ContentBlock {
     use base64::Engine as _;
     let encoded = base64::engine::general_purpose::STANDARD.encode(&shot.image);
     ContentBlock::image(encoded, shot.mime_type)
+}
+
+fn image_content(image: &[u8], mime_type: &str) -> ContentBlock {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(image);
+    ContentBlock::image(encoded, mime_type)
+}
+
+fn input_request(args: GuestInputArgs) -> AgentInputRequest {
+    AgentInputRequest {
+        action: args.action.trim().to_ascii_lowercase(),
+        x: args.x,
+        y: args.y,
+        button: args.button,
+        delta: args.delta,
+        key: args.key,
+        text: args.text,
+        clicks: args.clicks,
+        to_x: args.to_x,
+        to_y: args.to_y,
+        duration_ms: args.duration_ms,
+        repeat: args.repeat,
+        direction: args.direction,
+        amount: args.amount,
+    }
+}
+
+fn guest_observe_path(
+    vm_name: &str,
+    requested: Option<&str>,
+    image_format: &str,
+) -> Result<PathBuf, String> {
+    let image_format = if image_format.eq_ignore_ascii_case("png") {
+        "png"
+    } else {
+        "jpeg"
+    };
+    if let Some(requested) = requested.map(str::trim).filter(|path| !path.is_empty()) {
+        let path = PathBuf::from(requested);
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let valid = if image_format == "png" {
+            extension == "png"
+        } else {
+            extension == "jpg" || extension == "jpeg"
+        };
+        if !valid {
+            return Err(format!(
+                "Screenshot output path '{}' must end in {} for format={image_format}.",
+                path.display(),
+                if image_format == "png" {
+                    ".png"
+                } else {
+                    ".jpg or .jpeg"
+                }
+            ));
+        }
+        return Ok(path);
+    }
+    let safe_name: String = vm_name
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' || character == '_' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .take(64)
+        .collect();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_millis())
+        .unwrap_or(0);
+    Ok(std::env::temp_dir()
+        .join("ntwork-mcp")
+        .join("screenshots")
+        .join(format!(
+            "{safe_name}-observe-{stamp}.{}",
+            if image_format == "png" { "png" } else { "jpg" }
+        )))
+}
+
+fn guest_screen_summary(screen: &GuestScreen, path: &Path) -> String {
+    let meta = &screen.meta;
+    let foreground = if meta.window_title.trim().is_empty() {
+        "(no foreground window)".to_string()
+    } else {
+        format!(
+            "{} [{}] (pid {}, {})",
+            meta.window_title,
+            if meta.window_class.is_empty() {
+                "window"
+            } else {
+                &meta.window_class
+            },
+            meta.process_id,
+            if meta.process_name.is_empty() {
+                "unknown process"
+            } else {
+                &meta.process_name
+            }
+        )
+    };
+    let mut summary = format!(
+        "Guest screenshot saved to {} ({} bytes, {}x{}, dpi {}, format {}, capture {} ms). \
+         Source: ntwork guest agent, interactive session {}. Foreground: {}. Cursor: ({}, {}).",
+        path.display(),
+        meta.bytes,
+        meta.width,
+        meta.height,
+        meta.dpi,
+        meta.format,
+        meta.capture_ms,
+        meta.session,
+        foreground,
+        meta.cursor_x,
+        meta.cursor_y
+    );
+    if meta.blank {
+        summary.push_str(
+            " WARNING: the captured frame is entirely black; the guest may be locked, on a \
+             secure desktop, or between display modes.",
+        );
+    }
+    summary
+}
+
+fn encode_guest_preview(
+    image: Vec<u8>,
+    max_width: u32,
+    fallback_mime: &'static str,
+) -> (Vec<u8>, &'static str, u32, u32) {
+    let processed = (|| {
+        let image = image::load_from_memory(&image).ok()?;
+        let image = if image.width() > max_width {
+            image.resize(max_width, u32::MAX, image::imageops::FilterType::Lanczos3)
+        } else {
+            image
+        };
+        let rgb = image.to_rgb8();
+        let (width, height) = rgb.dimensions();
+        let mut jpeg = Vec::new();
+        let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 82);
+        encoder.encode_image(&rgb).ok()?;
+        Some((jpeg, "image/jpeg", width, height))
+    })();
+    processed.unwrap_or((image, fallback_mime, 0, 0))
+}
+
+async fn guest_observe_content(
+    screen: GuestScreen,
+    output_path: Option<&str>,
+    max_width: Option<u32>,
+) -> Result<Vec<ContentBlock>, String> {
+    let path = guest_observe_path(&screen.vm_name, output_path, &screen.meta.format)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|err| format!("create screenshot directory '{}': {err}", parent.display()))?;
+    }
+    tokio::fs::write(&path, &screen.image)
+        .await
+        .map_err(|err| format!("write screenshot '{}': {err}", path.display()))?;
+    let mut summary = guest_screen_summary(&screen, &path);
+    let width_limit = max_width.unwrap_or(1280).clamp(320, 4096);
+    let fallback_mime = if screen.meta.format.eq_ignore_ascii_case("png") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    };
+    let image = screen.image;
+    let (preview, mime_type, width, height) = tokio::task::spawn_blocking(move || {
+        encode_guest_preview(image, width_limit, fallback_mime)
+    })
+    .await
+    .map_err(|err| format!("screenshot encoding task failed: {err}"))?;
+    summary.push_str(&format!(
+        " Inline preview: {}x{} {}.",
+        width, height, mime_type
+    ));
+    let mut blocks = vec![ContentBlock::text(summary)];
+    if mime_type == "image/jpeg" {
+        blocks.push(ContentBlock::text(
+            "The inline image is a downscaled JPEG preview.",
+        ));
+    }
+    blocks.push(image_content(&preview, mime_type));
+    Ok(blocks)
 }
 
 /// A boot warning deserves an automatic screenshot: the LLM should see
@@ -286,6 +482,98 @@ pub struct GuestTransferArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuestAgentArgs {
+    #[schemars(
+        description = "Agent action: status (inspect the configured agent) or ensure (deploy and \
+                       start the self-contained ntwork guest agent over VIX; requires administrator \
+                       rights in the guest)."
+    )]
+    pub action: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuestInputArgs {
+    #[schemars(
+        description = "Input action: move, click, double_click, triple_click, right_click, \
+                       middle_click, mouse_down, mouse_up, drag, wheel, scroll, key, hold_key, \
+                       text, wait, or cursor_position."
+    )]
+    pub action: String,
+    #[schemars(description = "Guest primary-screen X coordinate in pixels for mouse actions.")]
+    pub x: Option<i32>,
+    #[schemars(description = "Guest primary-screen Y coordinate in pixels for mouse actions.")]
+    pub y: Option<i32>,
+    #[schemars(
+        description = "Mouse button for click, mouse_down/up, or drag: left (default), right, or \
+                       middle."
+    )]
+    pub button: Option<String>,
+    #[schemars(description = "Wheel delta for action=wheel (default 120; positive is up).")]
+    pub delta: Option<i32>,
+    #[schemars(
+        description = "Key or chord for action=key or hold_key, for example enter, tab, f4, \
+                       ctrl+a."
+    )]
+    pub key: Option<String>,
+    #[schemars(description = "Unicode text for action=text.")]
+    pub text: Option<String>,
+    #[schemars(description = "Click count for click (1-3, default 1).")]
+    pub clicks: Option<u32>,
+    #[schemars(description = "Drag end X coordinate for action=drag.")]
+    pub to_x: Option<i32>,
+    #[schemars(description = "Drag end Y coordinate for action=drag.")]
+    pub to_y: Option<i32>,
+    #[schemars(
+        description = "Duration in milliseconds: drag (default 300), hold_key (default 500), \
+                       wait (default 1000), or delay between key repeats."
+    )]
+    pub duration_ms: Option<u64>,
+    #[schemars(description = "Key repeat count for action=key (1-100, default 1).")]
+    pub repeat: Option<u32>,
+    #[schemars(description = "Scroll direction for action=scroll: up, down, left, or right.")]
+    pub direction: Option<String>,
+    #[schemars(description = "Scroll amount for action=scroll (wheel notches, default 3).")]
+    pub amount: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuestObserveArgs {
+    #[schemars(
+        description = "Optional host path for the full-resolution image. The extension must match \
+                       the format (default .jpg, or .png when format=png). Defaults to \
+                       %TEMP%\\ntwork-mcp\\screenshots\\<vm>-observe-<timestamp>.<ext>."
+    )]
+    pub output_path: Option<String>,
+    #[schemars(
+        description = "Capture format: jpeg (default; much faster for GUI loops) or png \
+                       (lossless, larger and slower)."
+    )]
+    pub format: Option<String>,
+    #[schemars(
+        description = "Maximum inline JPEG preview width (320-4096, default 1280). The saved \
+                       image keeps full resolution."
+    )]
+    pub max_width: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuestActArgs {
+    #[schemars(description = "Ordered input actions to execute; stops at the first failure.")]
+    pub actions: Vec<GuestInputArgs>,
+    #[schemars(
+        description = "Capture a final screenshot and return it inline (default true). Set false \
+                       for a text-only action confirmation."
+    )]
+    pub observe: Option<bool>,
+    #[schemars(description = "Capture format for the final observation: jpeg (default) or png.")]
+    pub format: Option<String>,
+    #[schemars(description = "Optional host path for the final image (extension must match).")]
+    pub output_path: Option<String>,
+    #[schemars(description = "Maximum inline JPEG preview width (320-4096, default 1280).")]
+    pub max_width: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScreenshotArgs {
     #[schemars(
         description = "Optional host path for the raw PNG (must end in .png). Defaults to \
@@ -436,8 +724,9 @@ impl NtworkServer {
         name = "get_system_state",
         annotations(read_only_hint = true),
         description = "Full state overview: active VM, power state, VMware Tools, per-VM \
-                       resources (KDNET/guest port/snapshot policy/timeouts), and configured VMs. \
-                       Always safe to call. Use it whenever the current state is unclear."
+                       resources (KDNET/guest port/snapshot policy/timeouts), configured VMs, and \
+                       guest-agent state. Always safe to call. Use it whenever the current state is \
+                       unclear."
     )]
     async fn get_system_state(&self) -> String {
         let mut text = self.controller.system_state_text().await;
@@ -450,10 +739,13 @@ impl NtworkServer {
             .filter(|user| !user.is_empty())
             .unwrap_or_else(|| "(not configured)".to_string());
         text.push_str(&format!(
-            "\nGuest execution: backend=auto. The in-guest HTTP agent is the fast path when \
-             reachable (its service identity is usually nt authority\\system); native VIX is the \
-             fallback and runs as the guest user {guest_user}. Active guest jobs: {active_jobs}. \
-             Pass backend=agent or backend=vix to force an identity/channel."
+            "\nGuest execution: backend=auto. The self-contained ntwork guest agent is preferred \
+             when reachable (usually nt authority\\system; commands/files/screenshots/desktop input); an \
+             external slavecomputer-style agent is API-compatible. Native VIX is the fallback and \
+             runs as the guest user {guest_user}. Active guest jobs: {active_jobs}. Use \
+             guest_agent action=status|ensure to inspect or provision the self-contained agent; \
+             guest_observe captures the interactive desktop quickly, guest_input drives it, and \
+             guest_act batches actions with an optional final observation."
         ));
         text.push_str(
             "\nUser-mode debugging: optional x64dbg + x64dbg-mcp forwarding. Call umd_status to \
@@ -874,6 +1166,148 @@ impl NtworkServer {
     }
 
     #[tool(
+        name = "guest_agent",
+        description = "Inspect or provision the self-contained ntwork guest agent. action=status                        reports whether the configured port serves the local agent, the external                        slavecomputer-style agent, or nothing. action=ensure uploads the local                        ntwork-guest-agent.exe over VIX, installs it as a SYSTEM scheduled task,                        opens the TCP port, and waits for /health. The guest user must be able to                        create a highest-privilege task. Stop any external agent on the same port                        before ensuring."
+    )]
+    async fn guest_agent(&self, Parameters(args): Parameters<GuestAgentArgs>) -> String {
+        let action = args.action.trim().to_ascii_lowercase();
+        match action.as_str() {
+            "status" => render(self.guest.agent_status().await),
+            "ensure" => {
+                if let Some(reason) = self.kernel.frozen_reason().await {
+                    return format!("ERROR: {reason}");
+                }
+                render(self.guest.ensure_local_agent().await)
+            }
+            other => format!("ERROR: unknown guest_agent action '{other}'. Use status or ensure."),
+        }
+    }
+
+    #[tool(
+        name = "guest_input",
+        description = "Inject mouse or keyboard input into the active interactive guest desktop \
+                       through the self-contained ntwork guest agent. Actions: move, click, \
+                       double_click, triple_click, right_click, middle_click, mouse_down, \
+                       mouse_up, drag, wheel, scroll, key, hold_key, text, wait, or \
+                       cursor_position. Mouse x/y are guest primary-screen pixels (use \
+                       guest_observe or vm_screenshot for coordinates). key accepts names/chords \
+                       such as enter, tab, f4, ctrl+a; text types Unicode. drag needs to_x/to_y; \
+                       hold_key/wait use duration_ms; scroll uses direction/amount. The agent \
+                       launches a helper in the active console session; the guest must be logged \
+                       in and unlocked, and UAC/secure-desktop prompts cannot be controlled. Run \
+                       guest_agent action=ensure first."
+    )]
+    async fn guest_input(&self, Parameters(args): Parameters<GuestInputArgs>) -> String {
+        if let Some(reason) = self.kernel.frozen_reason().await {
+            return format!("ERROR: {reason}");
+        }
+        if args.action.trim().is_empty() {
+            return "ERROR: guest_input action is required.".to_string();
+        }
+        let request = input_request(args);
+        render(self.guest.input_device(request).await)
+    }
+
+    #[tool(
+        name = "guest_observe",
+        annotations(read_only_hint = true),
+        description = "Capture the active interactive guest desktop through the self-contained \
+                       ntwork guest agent (fast path). Returns foreground window/process, cursor \
+                       position, display metadata, a saved full-resolution image (JPEG by default), \
+                       and an inline JPEG preview. This is the observation tool for GUI automation \
+                       loops; use vm_screenshot for boot/login or when the agent is unavailable. \
+                       The guest must be logged in and unlocked."
+    )]
+    async fn guest_observe(
+        &self,
+        Parameters(args): Parameters<GuestObserveArgs>,
+    ) -> CallToolResult {
+        let capture_format = args.format.as_deref().unwrap_or("jpeg");
+        match self.guest.capture_screen(capture_format).await {
+            Ok(screen) => {
+                match guest_observe_content(screen, args.output_path.as_deref(), args.max_width)
+                    .await
+                {
+                    Ok(blocks) => CallToolResult::success(blocks),
+                    Err(err) => {
+                        CallToolResult::error(vec![ContentBlock::text(format!("ERROR: {err}"))])
+                    }
+                }
+            }
+            Err(err) => CallToolResult::error(vec![ContentBlock::text(format!("ERROR: {err}"))]),
+        }
+    }
+
+    #[tool(
+        name = "guest_act",
+        description = "Execute an ordered batch of mouse/keyboard actions through the self-contained \
+                       ntwork guest agent, then optionally return a final guest_observe result. \
+                       This reduces model/tool round trips compared with one guest_input call per \
+                       action. Actions stop at the first failure; earlier actions are not rolled \
+                       back. Maximum 32 actions. Requires a logged-in, unlocked guest; input is \
+                       refused while the kernel is frozen."
+    )]
+    async fn guest_act(&self, Parameters(args): Parameters<GuestActArgs>) -> CallToolResult {
+        if let Some(reason) = self.kernel.frozen_reason().await {
+            return CallToolResult::error(vec![ContentBlock::text(format!("ERROR: {reason}"))]);
+        }
+        if args.actions.is_empty() {
+            return CallToolResult::error(vec![ContentBlock::text(
+                "ERROR: guest_act requires at least one action.".to_string(),
+            )]);
+        }
+        if args.actions.len() > 32 {
+            return CallToolResult::error(vec![ContentBlock::text(
+                "ERROR: guest_act accepts at most 32 actions per call.".to_string(),
+            )]);
+        }
+        let requests = args.actions.into_iter().map(input_request).collect();
+        match self.guest.input_sequence(requests).await {
+            Ok(results) => {
+                let mut text = format!(
+                    "Executed {} guest action(s):\n{}",
+                    results.len(),
+                    results
+                        .iter()
+                        .enumerate()
+                        .map(|(index, line)| format!("{}. {line}", index + 1))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+                let should_observe = args.observe.unwrap_or(true);
+                if !should_observe {
+                    return CallToolResult::success(vec![ContentBlock::text(text)]);
+                }
+                let capture_format = args.format.as_deref().unwrap_or("jpeg");
+                match self.guest.capture_screen(capture_format).await {
+                    Ok(screen) => {
+                        match guest_observe_content(
+                            screen,
+                            args.output_path.as_deref(),
+                            args.max_width,
+                        )
+                        .await
+                        {
+                            Ok(mut blocks) => {
+                                text.push_str("\n\nFinal observation:");
+                                blocks.insert(0, ContentBlock::text(text));
+                                CallToolResult::success(blocks)
+                            }
+                            Err(err) => CallToolResult::success(vec![ContentBlock::text(format!(
+                                "{text}\n\nFinal observation failed: {err}"
+                            ))]),
+                        }
+                    }
+                    Err(err) => CallToolResult::success(vec![ContentBlock::text(format!(
+                        "{text}\n\nFinal observation failed: {err}"
+                    ))]),
+                }
+            }
+            Err(err) => CallToolResult::error(vec![ContentBlock::text(format!("ERROR: {err}"))]),
+        }
+    }
+
+    #[tool(
         name = "vm_screenshot",
         annotations(read_only_hint = true),
         description = "Capture the active VM's display as an image for visual inspection. Use \
@@ -1153,8 +1587,9 @@ fn build_instructions(config: &AppConfig) -> String {
         "This server manages VM lifecycle, snapshots, guest command execution, host/guest file \
          transfer, user-mode debugging through x64dbg + x64dbg-mcp, and kernel debugging over \
          KDNET using an isolated DbgEng worker. Kernel debugging is KDNET-only. Guest execution \
-         has two channels: an optional in-guest HTTP agent fast path (usually SYSTEM identity) and \
-         a native VMware VIX fallback (guest user identity, no in-guest install required).\n\n",
+         has two channels: the self-contained ntwork guest agent (usually SYSTEM identity; \
+         commands, files, and desktop input) and a native VMware VIX fallback (guest user identity, \
+         no in-guest install required).\n\n",
     );
 
     out.push_str("## Configured VMs\n");
@@ -1224,6 +1659,19 @@ fn build_instructions(config: &AppConfig) -> String {
          byte offset; long output is retained on the host.\n\
          - `guest_transfer_to_vm` / `guest_transfer_from_vm` — copy files between host and guest; \
          backend auto/agent/vix. Downloads commit atomically.\n\
+         - `guest_agent` — inspect or provision the self-contained ntwork guest agent. \
+         action=ensure uploads and installs the sibling ntwork-guest-agent.exe as a SYSTEM \
+         scheduled task over VIX; stop any external agent occupying the configured port first.\n\
+         - `guest_observe` — fast agent-native screenshot of the interactive desktop with \
+         foreground window, process, cursor, DPI, and session metadata. Use it for GUI automation \
+         loops; vm_screenshot remains the boot/login and fallback path.\n\
+         - `guest_input` — inject mouse or keyboard input into the active interactive guest \
+         desktop. Includes click variants, drag, mouse down/up, scroll, key/hold_key, text, wait, \
+         and cursor_position. Requires guest_agent action=ensure and a logged-in, unlocked guest; \
+         coordinates are guest primary-screen pixels. UAC/secure-desktop prompts cannot be \
+         controlled.\n\
+         - `guest_act` — execute an ordered batch of guest_input actions and optionally return a \
+         final guest_observe image. Earlier actions are not rolled back if a later action fails.\n\
          - `umd_status` — read-only user-mode debugging dependency report for the active VM \
          (ports 9094/9095, cached session, C:\\Tools installs, processes, UAC, host plugin).\n\
          - `umd_ensure` — satisfy the x64dbg/x64dbg-mcp dependency chain and return a verified \
@@ -1240,6 +1688,27 @@ fn build_instructions(config: &AppConfig) -> String {
          - `kd_wait_for_event` — wait for a breakpoint/exception with a timeout; a timeout leaves \
          the target running.\n\
          - `kd_breakpoint` — set/list/delete/enable/disable kernel breakpoints through DbgEng.\n\n",
+    );
+
+    out.push_str("## Guest agent and desktop input\n");
+    out.push_str(
+        "- The server ships ntwork-guest-agent.exe next to the MCP binary. `guest_agent action=ensure` \
+         uploads it to C:\\\\ProgramData\\\\ntwork-mcp, installs a SYSTEM scheduled task, creates the \
+         TCP firewall rule, and starts it. This requires a running VM, VMware Tools, guest \
+         credentials, and administrator rights in the guest. The self-contained agent is preferred; \
+         an external slavecomputer-style agent is API-compatible but is not required.\n\
+         - The agent provides synchronous/async commands, jobs/output, file upload/download, \
+         desktop input, and screen capture. `guest_input` actions are move, click, double_click, \
+         triple_click, right_click, middle_click, mouse_down, mouse_up, drag, wheel, scroll, key, \
+         hold_key, text, wait, and cursor_position. `guest_observe` returns a full JPEG (or PNG \
+         with format=png) plus a downscaled JPEG and foreground/cursor metadata; `guest_act` runs \
+         a batch and can finish with an observation.\n\
+         - Desktop input and capture use a helper in the active interactive session. The guest \
+         must be logged in and unlocked; lock screen, UAC/secure desktop, and a disconnected RDP \
+         session are not controllable. Input is refused while the kernel is frozen.\n\
+         - Do not stop or replace a running external agent automatically. `guest_agent action=ensure` \
+         reports a port conflict and asks the caller to stop it first. An older self-contained \
+         agent is stopped, replaced, and restarted by `ensure`.\n\n",
     );
 
     out.push_str("## Kernel debugging (KDNET + DbgEng worker)\n");
@@ -1374,6 +1843,9 @@ fn build_instructions(config: &AppConfig) -> String {
          - Reboot guest: vm_restart mode=soft; if it hangs, vm_restart mode=hard.\n\
          - Deploy and run: guest_transfer_to_vm(host file) -> guest_run_command -> \
          guest_job action=wait/output for async jobs.\n\
+         - Desktop automation: guest_agent action=ensure -> guest_observe -> guest_act with a \
+         short action batch (click/type/key) and observe=true -> use the returned image to decide \
+         the next batch. Fall back to vm_screenshot + guest_input when the agent is unavailable.\n\
          - Check identity before permission-sensitive work: guest_run_command \
          (command=\"whoami\", backend=\"agent\"|\"vix\").\n\
          - Switch VMs: vm_list -> vm_select(name) -> get_system_state.\n\
@@ -1473,5 +1945,42 @@ mod tests {
             "VMware Tools is running; the guest is healthy."
         ));
         assert!(!warrants_auto_screenshot("Snapshot 'clean' restored."));
+    }
+
+    #[test]
+    fn guest_input_args_map_to_agent_request() {
+        let request = input_request(GuestInputArgs {
+            action: "Triple_Click".to_string(),
+            x: Some(10),
+            y: Some(20),
+            button: Some("right".to_string()),
+            delta: None,
+            key: None,
+            text: None,
+            clicks: Some(2),
+            to_x: Some(30),
+            to_y: Some(40),
+            duration_ms: Some(250),
+            repeat: Some(2),
+            direction: Some("down".to_string()),
+            amount: Some(3),
+        });
+        assert_eq!(request.action, "triple_click");
+        assert_eq!(request.x, Some(10));
+        assert_eq!(request.to_y, Some(40));
+        assert_eq!(request.duration_ms, Some(250));
+        assert_eq!(request.direction.as_deref(), Some("down"));
+    }
+
+    #[test]
+    fn guest_observe_path_tracks_image_format() {
+        assert!(guest_observe_path("Test VM", Some("shot.jpg"), "jpeg").is_ok());
+        assert!(guest_observe_path("Test VM", Some("shot.png"), "jpeg").is_err());
+        assert!(guest_observe_path("Test VM", Some("shot.jpg"), "png").is_err());
+        let png = guest_observe_path("Test VM", None, "png").unwrap();
+        assert_eq!(png.extension().and_then(|ext| ext.to_str()), Some("png"));
+        let jpeg = guest_observe_path("Test VM", None, "jpeg").unwrap();
+        assert!(jpeg.to_string_lossy().contains("observe"));
+        assert_eq!(jpeg.extension().and_then(|ext| ext.to_str()), Some("jpg"));
     }
 }

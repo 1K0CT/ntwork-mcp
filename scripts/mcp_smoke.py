@@ -24,6 +24,10 @@ Modes:
                        verify a wait timeout leaves the target running, exercise
                        an unresolved breakpoint rejection, then disconnect and
                        verify the guest still responds.
+    agent-smoke        ensure the self-contained ntwork guest agent, run a
+                       command, an async job, file upload/download, agent-native
+                       screenshot, a cursor action batch, and a mouse move
+                       through the interactive-session helper.
 """
 
 import argparse
@@ -714,6 +718,124 @@ def mode_umd_attach(client, args):
             raise AssertionError(f"existing {arch} listener rejected the proxied call")
 
 
+def mode_agent_smoke(client, args):
+    if not args.vm:
+        raise SystemExit("--vm is required for agent-smoke")
+    select_if_requested(client, args.vm)
+    status = client.tool("guest_agent", {"action": "status"}, timeout=60)
+    report("guest_agent status before", status)
+    if "ntwork guest agent" not in status or "screenshot: false" in status.lower():
+        ensured = client.tool("guest_agent", {"action": "ensure"}, timeout=600)
+        report("guest_agent ensure", ensured)
+        if ensured.startswith("ERROR"):
+            raise AssertionError("self-contained agent deployment failed")
+    status = client.tool("guest_agent", {"action": "status"}, timeout=60)
+    report("guest_agent status after", status)
+    if "ntwork guest agent" not in status:
+        raise AssertionError("self-contained agent is not active")
+    if "screenshot: true" not in status.lower():
+        raise AssertionError("self-contained agent lacks screenshot support")
+
+    whoami = client.tool("guest_run_command", {"command": "whoami", "backend": "agent"})
+    report("agent identity", whoami)
+    if "nt authority\system" not in whoami.lower():
+        raise AssertionError("agent identity is not SYSTEM")
+
+    observe = client.tool_raw("guest_observe", {"max_width": 640}, timeout=120)
+    observe_result = observe.get("result", {})
+    observe_blocks = observe_result.get("content", [])
+    observe_text = "\n".join(
+        block.get("text", "")
+        for block in observe_blocks
+        if block.get("type") == "text"
+    )
+    report("agent observe", observe_text or json.dumps(observe_result, ensure_ascii=False))
+    if not any(block.get("type") == "image" for block in observe_blocks):
+        raise AssertionError("guest_observe did not return an image")
+    if "Source: ntwork guest agent" not in observe_text:
+        raise AssertionError("guest_observe metadata is missing")
+
+    act = client.tool_raw(
+        "guest_act",
+        {
+            "actions": [
+                {"action": "cursor_position"},
+                {"action": "wait", "duration_ms": 100},
+            ],
+            "observe": True,
+            "max_width": 640,
+        },
+        timeout=120,
+    )
+    act_result = act.get("result", {})
+    act_blocks = act_result.get("content", [])
+    act_text = "\n".join(
+        block.get("text", "")
+        for block in act_blocks
+        if block.get("type") == "text"
+    )
+    report("agent action batch", act_text or json.dumps(act_result, ensure_ascii=False))
+    if "Executed 2 guest action(s)" not in act_text:
+        raise AssertionError("guest_act did not execute both actions")
+    if not any(block.get("type") == "image" for block in act_blocks):
+        raise AssertionError("guest_act did not return the final observation")
+
+    submitted = client.tool(
+        "guest_run_command",
+        {"command": "echo agent-async-ok", "mode": "async", "backend": "agent"},
+        timeout=60,
+    )
+    report("agent async submit", submitted)
+    match = re.search(r"job ([0-9a-f]+)", submitted)
+    if not match:
+        raise AssertionError("agent async job id missing")
+    waited = client.tool(
+        "guest_job", {"action": "wait", "job_id": match.group(1)}, timeout=60
+    )
+    report("agent async wait", waited)
+    if "Status: succeeded" not in waited:
+        raise AssertionError("agent async command failed")
+
+    upload = Path(tempfile.gettempdir()) / "ntwork-local-agent-upload.txt"
+    download = Path(tempfile.gettempdir()) / "ntwork-local-agent-download.txt"
+    upload.write_text("local-agent-payload\n", encoding="ascii")
+    guest = r"C:\Windows\Temp\ntwork-local-agent-smoke.txt"
+    report(
+        "agent upload",
+        client.tool(
+            "guest_transfer_to_vm",
+            {"host_path": str(upload), "guest_path": guest, "overwrite": True, "backend": "agent"},
+            timeout=120,
+        ),
+    )
+    report(
+        "agent download",
+        client.tool(
+            "guest_transfer_from_vm",
+            {"guest_path": guest, "host_path": str(download), "overwrite": True, "backend": "agent"},
+            timeout=120,
+        ),
+    )
+    if not download.exists() or "local-agent-payload" not in download.read_text(
+        encoding="utf-8", errors="replace"
+    ):
+        raise AssertionError("agent download content mismatch")
+    report(
+        "agent input move",
+        client.tool("guest_input", {"action": "move", "x": 100, "y": 100}, timeout=60),
+    )
+    client.tool(
+        "guest_run_command",
+        {"command": f'del /q "{guest}"', "backend": "agent"},
+        timeout=60,
+    )
+    for path in (upload, download):
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
 def mode_lifecycle(client, args):
     if not args.vm:
         raise SystemExit("--vm is required for lifecycle")
@@ -762,6 +884,7 @@ def main():
             "umd-smoke",
             "umd-attach",
             "kd-smoke",
+            "agent-smoke",
         ],
     )
     parser.add_argument("--config", required=True, help="config.json path")
@@ -816,6 +939,7 @@ def main():
             "umd-smoke": mode_umd_smoke,
             "umd-attach": mode_umd_attach,
             "kd-smoke": mode_kd_smoke,
+            "agent-smoke": mode_agent_smoke,
         }[args.mode](client, args)
         print("\nSMOKE TEST PASSED:", args.mode)
     finally:

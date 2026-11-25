@@ -39,8 +39,10 @@ management.
   (host capture first on a secondary monitor, guest capture with host fallback)
 - Guest commands with stdout/stderr/exit-code capture, sync and async jobs
 - Host <-> guest file transfer with atomic downloads
+- Self-contained guest agent with commands, jobs, file transfer, fast
+  agent-native screenshots, and interactive desktop mouse/keyboard input
 - Dual guest-execution channels:
-  - optional in-guest HTTP agent fast path (slavecomputer-compatible; usually SYSTEM)
+  - self-contained ntwork guest agent fast path (usually SYSTEM)
   - native VMware VIX fallback (guest user; no in-guest installation required)
 - User-mode debugging proxy for x64dbg + x64dbg-mcp:
   - automatic guest dependency probe, deployment, launch, token acquisition
@@ -74,7 +76,7 @@ Optional, depending on the features used:
 Target guest:
 
 - A running Windows VM with VMware Tools for guest operations.
-- Guest credentials, or a working in-guest HTTP agent.
+- Guest credentials (for VIX/bootstrap) or a working in-guest agent.
 - For KDNET: `bcdedit /debug on` and matching `net` hostip/port/key settings.
 
 ## Installation
@@ -82,17 +84,18 @@ Target guest:
 ### Build from source
 
 Clone or copy this repository onto the Windows host, then build the server and
-worker together:
+its helpers together:
 
 ```bash
 cargo build --release
 ```
 
-The two deliverables are siblings:
+The deliverables are siblings:
 
 ```text
 target/release/ntwork-mcp.exe
 target/release/ntwork-kd-worker.exe
+target/release/ntwork-guest-agent.exe
 ```
 
 Keep them in the same directory. The server locates the worker next to its own
@@ -288,7 +291,7 @@ Per-VM blocks win over the global `Security`, `Guest`, and `Timeouts` sections.
 describe one host debugger tree/symbol cache and host-wide launch policy, while
 KDNET port/key and all guest credentials stay per VM.
 
-## MCP tools (29)
+## MCP tools (33)
 
 | Tool | Purpose |
 | --- | --- |
@@ -301,6 +304,10 @@ KDNET port/key and all guest credentials stay per VM.
 | `guest_run_command` | Run cmd.exe in the guest; sync or async; backend auto/agent/vix |
 | `guest_job` | Job status/output/wait/cancel/list |
 | `guest_transfer_to_vm` / `guest_transfer_from_vm` | Host <-> guest file copy |
+| `guest_agent` | Inspect, upgrade, or provision the self-contained ntwork guest agent |
+| `guest_observe` | Fast agent-native screenshot with foreground/cursor metadata and inline preview |
+| `guest_input` | Mouse/keyboard input on the active interactive guest desktop |
+| `guest_act` | Ordered input batch with an optional final observation |
 | `umd_status` | Read-only x64dbg/x64dbg-mcp dependency report for the active VM |
 | `umd_ensure` | Probe, deploy, configure, launch, and verify the active VM's debugger |
 | `umd_list_tools` | Forward `tools/list`; optionally return one tool's inputSchema |
@@ -318,10 +325,11 @@ KDNET port/key and all guest credentials stay per VM.
 
 Guest execution picks a backend per call:
 
-- `backend=auto` (default): use the in-guest HTTP agent when healthy, otherwise
-  native VIX.
-- `backend=agent`: require the in-guest HTTP agent. Commands usually run as
-  `nt authority\system` because the agent is commonly installed as a SYSTEM boot
+- `backend=auto` (default): use the self-contained ntwork guest agent when
+  healthy, otherwise native VIX.
+- `backend=agent`: require the guest agent (the self-contained agent or an
+  API-compatible external one). Commands usually run as `nt authority\system`
+  because `guest_agent ensure` installs the local agent as a SYSTEM scheduled
   task. This is verified with `whoami` and reported as the job identity.
 - `backend=vix`: force native VMware VIX. Commands run as `GuestUsername` and do
   not require any in-guest installation.
@@ -334,6 +342,40 @@ can run up to four jobs concurrently; VIX guest operations are serialized.
 Agent resolution: explicit `Guest.AgentBaseUrl`, otherwise `getGuestIPAddress`
 plus `Guest.AgentPort`. Health checks are cached; an unreachable agent falls back
 to VIX in `auto` mode.
+
+### Self-contained guest agent
+
+`guest_agent action=ensure` deploys the sibling `ntwork-guest-agent.exe` into
+`C:\ProgramData\ntwork-mcp`, installs a SYSTEM scheduled task, opens the
+configured TCP port, and waits for `/health`. It requires a running VM, VMware
+Tools, guest credentials, and administrator rights in the guest. The agent
+implements the command/job/file API used by `backend=agent`; an external
+slavecomputer-style agent is API-compatible but is no longer required. If an
+external agent already owns the configured port, `ensure` reports the conflict
+instead of stopping it. An older self-contained agent without screenshot support
+is stopped, replaced, and restarted by `ensure`. The agent HTTP API has no bearer
+token, matching the legacy slavecomputer protocol; its firewall rule is limited
+to `LocalSubnet`. Keep it on a trusted lab network.
+
+`guest_observe` is the fast observation path for GUI automation. It captures the
+active interactive desktop through the self-contained agent, saves a
+full-resolution image (JPEG by default; PNG with `format=png`), and returns an
+inline JPEG preview plus foreground window, process, cursor, session, and DPI
+metadata. The agent-native path avoids `vmrun captureScreen` overhead and is
+typically a few hundred milliseconds. `vm_screenshot` remains the recommended
+boot/login and fallback path.
+
+`guest_input` drives the active interactive desktop through the self-contained
+agent. Actions are `move`, `click`, `double_click`, `triple_click`,
+`right_click`, `middle_click`, `mouse_down`, `mouse_up`, `drag`, `wheel`,
+`scroll`, `key`, `hold_key`, `text`, `wait`, and `cursor_position`; mouse
+coordinates are guest primary-screen pixels. `drag` takes `to_x`/`to_y`,
+`hold_key`/`wait` take `duration_ms`, `scroll` takes `direction`/`amount`, and
+`key` can repeat. `guest_act` executes an ordered batch and can return a final
+`guest_observe` image. Input and capture are performed by a helper launched into
+the logged-in session, so the guest must be logged in and unlocked; lock screen,
+UAC/secure desktop, and disconnected RDP sessions cannot be controlled. Input is
+refused while the kernel is frozen.
 
 ### Commands and jobs
 
@@ -532,6 +574,18 @@ the target VM is always the active VM.
    DbgEngCoreDMExt, DbgModelApiXtn, JsProvider) and optional scripts are loaded;
    per-extension warnings are reported.
 
+### Stable host address
+
+KDNET stores the debugger host's IP in the target BCD, not in this server's
+config. A Wi-Fi or DHCP address that changes makes the stored hostip invalid and
+can break kernel debugging even though the VM and agent are healthy. Prefer a
+stable host virtual-adapter address, for example the host-side address of a
+VMware host-only network, and keep it fixed. A VMnet8 NAT host adapter may not
+be reachable from a NAT guest; a host-only VMnet adapter or a dedicated
+host-only NIC is the more reliable dependency. If the selected host address
+changes, update the guest with `bcdedit /set {dbgsettings} hostip <address>` and
+reboot. Preflight reports a guest hostip that is not assigned locally.
+
 ### State and guest guard
 
 `kd_status` reports the engine's authoritative execution status: `Go`, `Break`,
@@ -667,19 +721,22 @@ end-to-end check:
 python -I scripts/mcp_smoke.py --config config.json readonly
 python -I scripts/mcp_smoke.py --config config.json --vm <VM_NAME> guest-smoke
 python -I scripts/mcp_smoke.py --config config.json --vm <VM_NAME> kd-smoke
+python -I scripts/mcp_smoke.py --config config.json --vm <VM_NAME> agent-smoke
 ```
 
 Modes: `readonly`, `screenshot`, `offline-snapshots`, `boot-screenshot`,
 `boot-fallback`, `guest-smoke`, `lifecycle`, `umd-smoke`, `umd-attach`,
-`kd-smoke`. `umd-smoke` may deploy roughly 100 MB on first use; `kd-smoke` needs
-a running KDNET-enabled VM and leaves it powered on and running.
+`kd-smoke`, `agent-smoke`. `umd-smoke` may deploy roughly 100 MB on first use;
+`kd-smoke` needs a running KDNET-enabled VM and leaves it powered on and running.
+`agent-smoke` also exercises `guest_observe` and `guest_act`.
 
 Source layout:
 
 ```text
 src/server.rs       MCP tools and server instructions
 src/vm/             vmrun-backed lifecycle, snapshots, screenshots
-src/guest/          jobs, VIX execution, HTTP agent client
+src/guest/          jobs, VIX execution, guest-agent client/deployment
+src/guest_agent/    self-contained agent HTTP API, screen capture, and input helpers
 src/umd/            x64dbg dependency chain and x64dbg-mcp proxy
 src/kd/             KDNET preflight, DbgEng worker, manager
 scripts/            smoke harness
@@ -688,8 +745,12 @@ docs/               language documentation
 
 ## Verification
 
-- Unit tests and lint checks pass: 72 tests, `clippy -D warnings`, `fmt --check`.
-- MCP stdio: 29 tools registered; state, list, select, and tool discovery verified.
+- Unit tests and lint checks pass: 79 tests, `clippy -D warnings`, `fmt --check`.
+- MCP stdio: 33 tools registered; state, list, select, and tool discovery verified.
+- Self-contained agent: deployed over VIX, installed as a SYSTEM scheduled task,
+  served commands/jobs/files, returned agent-native screenshots with foreground
+  metadata, executed input batches, and injected mouse/keyboard/text/drag through
+  the interactive-session helper into Notepad; verified with guest screenshots.
 - Guest operations: both backends, identity reporting, sync/async jobs,
   timeout/cancel, file upload/download, and cleanup verified on Windows 10/11
   test guests.

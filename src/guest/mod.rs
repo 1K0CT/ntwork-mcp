@@ -24,7 +24,7 @@ use crate::winutil::{decode_console_output, encode_console_text};
 
 pub mod agent;
 
-use agent::{AgentClient, AgentCommandResponse};
+use agent::{AgentClient, AgentCommandResponse, AgentInputRequest, AgentScreen};
 
 const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 const SYNC_OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -99,6 +99,13 @@ pub struct JobView {
     /// Effective execution identity: the VIX guest user, or the agent service
     /// identity (typically `nt authority\system`).
     pub identity: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct GuestScreen {
+    pub vm_name: String,
+    pub image: Vec<u8>,
+    pub meta: agent::ScreenMeta,
 }
 
 impl JobView {
@@ -536,6 +543,276 @@ impl GuestManager {
             }
         }
         active
+    }
+
+    // ═══════════════════════════════════════════════════════════════
+    //  SELF-CONTAINED GUEST AGENT
+    // ═══════════════════════════════════════════════════════════════
+
+    pub async fn agent_status(&self) -> Result<String, VmError> {
+        let vm = self.controller.guest_ready().await?;
+        let base = self.agent.base_url(&vm).await;
+        let local = self.agent.is_local_agent(&vm).await;
+        let available = self.agent.is_available(&vm).await;
+        let identity = if available {
+            self.agent.identity(&vm).await
+        } else {
+            "unavailable".to_string()
+        };
+        let kind = if local {
+            "ntwork guest agent"
+        } else if available {
+            "external agent (not self-contained)"
+        } else {
+            "not reachable"
+        };
+        let screenshot = if local {
+            self.agent.supports_screenshot(&vm).await
+        } else {
+            false
+        };
+        Ok(format!(
+            "Guest agent: {kind}\nVM: {}\nURL: {}\nAvailable: {available}\nIdentity: {identity}\n\
+             Screenshot: {screenshot}\nSelf-contained path: {}\nData: {}",
+            vm.name,
+            base.as_deref().unwrap_or("(no guest IP)"),
+            local_agent_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|err| format!("(missing: {err})")),
+            guest_agent_data_dir()
+        ))
+    }
+
+    pub async fn ensure_local_agent(&self) -> Result<String, VmError> {
+        let vm = self.controller.guest_ready().await?;
+        // A reboot can leave the agent task starting before the guest IP or
+        // HTTP listener is ready. Give an already-installed local agent time to
+        // come up before deciding to redeploy over a running executable. An
+        // older local agent is stopped before the new binary is uploaded.
+        let mut outdated_local = false;
+        for _ in 0..20 {
+            if self.agent.is_local_agent(&vm).await {
+                if self.agent.supports_screenshot(&vm).await {
+                    let identity = self.agent.identity(&vm).await;
+                    return Ok(format!(
+                        "Self-contained guest agent is already running on {} as {identity}.",
+                        vm.name
+                    ));
+                }
+                outdated_local = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        if !outdated_local && self.agent.is_available(&vm).await {
+            return Err(VmError::Refused(format!(
+                "The configured agent port {} is serving an external slavecomputer-style agent, \
+                 not the self-contained ntwork agent. Stop/uninstall the external agent, then \
+                 retry guest_agent action=ensure.",
+                vm.guest.agent_port
+            )));
+        }
+        if outdated_local {
+            // Best effort: the upload retry below reports a locked executable
+            // with an actionable message if the task could not be stopped.
+            let _ = self.stop_local_agent(&vm).await;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let host_agent = local_agent_path()?;
+        if !host_agent.is_file() {
+            return Err(VmError::Other(format!(
+                "Self-contained agent binary '{}' is missing. Build the ntwork-guest-agent \
+                 binary alongside ntwork-mcp.",
+                host_agent.display()
+            )));
+        }
+        let install_dir = guest_agent_install_dir();
+        self.ensure_guest_dir(&vm, install_dir).await;
+        let guest_exe = format!(r"{install_dir}\ntwork-guest-agent.exe");
+        let mut upload_error = None;
+        let mut uploaded = false;
+        for attempt in 0..3 {
+            match self
+                .copy_to_guest(&vm, &host_agent, &guest_exe, Duration::from_secs(120))
+                .await
+            {
+                Ok(()) => {
+                    uploaded = true;
+                    break;
+                }
+                Err(err) => {
+                    upload_error = Some(err.to_string());
+                    if attempt < 2 {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                }
+            }
+        }
+        if !uploaded {
+            return Err(VmError::Other(format!(
+                "Could not upload the guest agent to '{guest_exe}'. The previous agent may still \
+                 be running; stop the ntwork-mcp-agent task and retry. Last error: {}",
+                upload_error.unwrap_or_else(|| "(unknown)".to_string())
+            )));
+        }
+        let listen = format!("0.0.0.0:{}", vm.guest.agent_port);
+        let data = guest_agent_data_dir();
+        let args = vec![
+            "-T".to_string(),
+            "ws".to_string(),
+            "-gu".to_string(),
+            vm.guest_username.clone(),
+            "-gp".to_string(),
+            vm.guest_password.clone(),
+            "runProgramInGuest".to_string(),
+            vm.vmx_path.clone(),
+            guest_exe.clone(),
+            "--install".to_string(),
+            "--listen".to_string(),
+            listen,
+            "--data".to_string(),
+            data.to_string(),
+        ];
+        let output = self
+            .controller
+            .run_guest_vmrun(&vm, &args, Duration::from_secs(120), "guest_agent_install")
+            .await?;
+        if !output.success() {
+            return Err(VmError::command_failed(
+                "guest_agent_install",
+                output.detail(),
+            ));
+        }
+        self.agent.refresh(&vm).await;
+        for _ in 0..60 {
+            if self.agent.is_local_agent(&vm).await {
+                let identity = self.agent.identity(&vm).await;
+                return Ok(format!(
+                    "Self-contained guest agent installed at {guest_exe} and started on {}; \
+                     identity: {identity}.",
+                    vm.name
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        Err(VmError::Other(format!(
+            "Guest agent was installed but did not become reachable on port {} within 30s. \
+             Check the guest task status and firewall.",
+            vm.guest.agent_port
+        )))
+    }
+
+    async fn stop_local_agent(&self, vm: &ActiveVm) -> Result<(), VmError> {
+        let args = vec![
+            "-T".to_string(),
+            "ws".to_string(),
+            "-gu".to_string(),
+            vm.guest_username.clone(),
+            "-gp".to_string(),
+            vm.guest_password.clone(),
+            "runProgramInGuest".to_string(),
+            vm.vmx_path.clone(),
+            r"C:\Windows\System32\schtasks.exe".to_string(),
+            "/End".to_string(),
+            "/TN".to_string(),
+            "ntwork-mcp-agent".to_string(),
+        ];
+        let output = self
+            .controller
+            .run_guest_vmrun(vm, &args, Duration::from_secs(30), "guest_agent_stop")
+            .await?;
+        if !output.success() {
+            return Err(VmError::command_failed("guest_agent_stop", output.detail()));
+        }
+        Ok(())
+    }
+
+    pub async fn input_device(&self, request: AgentInputRequest) -> Result<String, VmError> {
+        let mut results = self.input_sequence(vec![request]).await?;
+        Ok(results.remove(0))
+    }
+
+    /// Execute a sequence through one agent session. Actions already sent are
+    /// not rolled back if a later action fails.
+    pub async fn input_sequence(
+        &self,
+        requests: Vec<AgentInputRequest>,
+    ) -> Result<Vec<String>, VmError> {
+        if requests.is_empty() {
+            return Err(VmError::Other("no input actions supplied".to_string()));
+        }
+        let vm = self.controller.guest_ready().await?;
+        if !self.agent.is_local_agent(&vm).await {
+            return Err(VmError::Refused(
+                "Desktop input requires the self-contained ntwork guest agent. Run \
+                 guest_agent action=ensure first."
+                    .to_string(),
+            ));
+        }
+        let mut results = Vec::with_capacity(requests.len());
+        for (index, request) in requests.into_iter().enumerate() {
+            let response = self.agent.input(&vm, &request).await.map_err(|err| {
+                VmError::Other(format!(
+                    "Action {} ('{}') failed after {} completed: {err}",
+                    index + 1,
+                    request.action,
+                    results.len()
+                ))
+            })?;
+            if !response.ok {
+                return Err(VmError::Other(format!(
+                    "Action {} ('{}') failed after {} completed: {}",
+                    index + 1,
+                    request.action,
+                    results.len(),
+                    response
+                        .error
+                        .unwrap_or_else(|| "guest input failed".to_string())
+                )));
+            }
+            let mut line = format!(
+                "'{}': {} in interactive session {}",
+                request.action,
+                response.message.as_deref().unwrap_or("input sent"),
+                response.session
+            );
+            if let (Some(x), Some(y), Some(width), Some(height)) =
+                (response.x, response.y, response.width, response.height)
+            {
+                line.push_str(&format!("; cursor ({x}, {y}) on {width}x{height}"));
+            }
+            results.push(line);
+        }
+        Ok(results)
+    }
+
+    pub async fn capture_screen(&self, format: &str) -> Result<GuestScreen, VmError> {
+        let vm = self.controller.guest_ready().await?;
+        if !self.agent.is_local_agent(&vm).await {
+            return Err(VmError::Refused(
+                "Fast guest screenshots require the self-contained ntwork guest agent. Run \
+                 guest_agent action=ensure first, or use vm_screenshot for the boot/login path."
+                    .to_string(),
+            ));
+        }
+        if !self.agent.supports_screenshot(&vm).await {
+            return Err(VmError::Refused(
+                "The running ntwork guest agent does not support screenshots. Run \
+                 guest_agent action=ensure to upgrade it to the current build."
+                    .to_string(),
+            ));
+        }
+        let screen: AgentScreen = self.agent.screenshot(&vm, format).await.map_err(|err| {
+            VmError::Other(format!(
+                "Fast guest screenshot failed: {err}. Ensure the guest is logged in and \
+                     unlocked, or use vm_screenshot as a fallback."
+            ))
+        })?;
+        Ok(GuestScreen {
+            vm_name: vm.name,
+            image: screen.image,
+            meta: screen.meta,
+        })
     }
 
     // ═══════════════════════════════════════════════════════════════
@@ -1725,6 +2002,26 @@ fn guest_parent(path: &str) -> Option<String> {
         return None;
     }
     Some(parent.to_string())
+}
+
+fn guest_agent_install_dir() -> &'static str {
+    r"C:\ProgramData\ntwork-mcp"
+}
+
+fn guest_agent_data_dir() -> &'static str {
+    r"C:\ProgramData\ntwork-mcp\data"
+}
+
+fn local_agent_path() -> Result<PathBuf, VmError> {
+    let dir = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok(dir.join(if cfg!(windows) {
+        "ntwork-guest-agent.exe"
+    } else {
+        "ntwork-guest-agent"
+    }))
 }
 
 async fn commit_host_temp(temp: &Path, host: &Path) -> Result<(), VmError> {

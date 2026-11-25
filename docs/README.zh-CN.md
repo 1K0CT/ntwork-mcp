@@ -31,6 +31,7 @@ VM/Guest 管理通道。
 - 启动健康检查、桌面稳定等待、多显示器感知截图（副屏优先宿主机窗口截图，Guest 截图回退）
 - 客机命令执行：捕获 stdout/stderr/退出码，支持同步与异步任务
 - 宿主机 ↔ 客机文件互传（下载原子提交）
+- 自包含 Guest Agent：命令、任务、文件传输、Agent 原生截图与交互式桌面鼠标/键盘输入
 - 双通道客机执行：
   - Guest 内 HTTP Agent 快速路径（兼容 slavecomputer；通常以 SYSTEM 运行）
   - 原生 VMware VIX 回退（以 Guest 用户运行，无需在 VM 内安装任何程序）
@@ -58,7 +59,7 @@ VM/Guest 管理通道。
 
 - 内核调试：Windows SDK Debugging Tools（`dbgeng.dll`、`winext\`、`winxp\`）。
 - 用户态调试：宿主机 x64dbg 树及 x64dbg-MCP 插件。
-- Guest 快速执行：兼容 slavecomputer 的 Guest HTTP Agent；原生 VIX 无需安装。
+- Guest 快速执行：自包含 ntwork Guest Agent（通过 VIX 引导部署）；原生 VIX 无需 Guest 安装。
 - MCP 客户端（Claude Code 或其他 stdio MCP Host）。
 
 目标 Guest：
@@ -71,17 +72,18 @@ VM/Guest 管理通道。
 
 ### 从源码构建
 
-将仓库克隆或复制到 Windows 宿主机，同时构建服务器和 worker：
+将仓库克隆或复制到 Windows 宿主机，同时构建服务器及其 helper：
 
 ```bash
 cargo build --release
 ```
 
-两个交付文件必须位于同一目录：
+交付文件必须位于同一目录：
 
 ```text
 target/release/ntwork-mcp.exe
 target/release/ntwork-kd-worker.exe
+target/release/ntwork-guest-agent.exe
 ```
 
 服务器从自身可执行文件旁查找 worker；只部署其中一个会导致内核调试不可用。
@@ -267,7 +269,7 @@ kd_control continue -> kd_disconnect
 
 每 VM 配置优先于全局 `Security` / `Guest` / `Timeouts`。`UserModeDebug` 与 `KernelDebug` 刻意保持全局：它们描述一份宿主机调试器树、符号缓存和与 VM 无关的启动策略；KDNET 端口/key 与客机凭据仍按 VM 划分。
 
-## MCP 工具（29 个）
+## MCP 工具（33 个）
 
 | 工具 | 说明 |
 | --- | --- |
@@ -280,6 +282,10 @@ kd_control continue -> kd_disconnect
 | `guest_run_command` | 在 Guest 中执行 cmd.exe；sync/async；backend=auto/agent/vix |
 | `guest_job` | 任务 status/output/wait/cancel/list |
 | `guest_transfer_to_vm` / `guest_transfer_from_vm` | 宿主机 ↔ 客机文件复制 |
+| `guest_agent` | 检查、升级或部署自包含 ntwork Guest Agent |
+| `guest_observe` | Agent 原生快速截图，返回前台窗口/光标元数据与内联预览 |
+| `guest_input` | 在当前交互式 Guest 桌面注入鼠标/键盘输入 |
+| `guest_act` | 顺序执行一批输入动作，可选返回最终观察 |
 | `umd_status` | 只读检查当前 VM 的 x64dbg/x64dbg-mcp 依赖状态 |
 | `umd_ensure` | 探测、部署、配置、启动并验证当前 VM 的调试器 |
 | `umd_list_tools` | 转发 `tools/list`；可返回单个工具的 inputSchema |
@@ -297,13 +303,36 @@ kd_control continue -> kd_disconnect
 
 每次调用可选择：
 
-- `backend=auto`（默认）：Agent 健康时走 Agent，否则回退 VIX。
-- `backend=agent`：强制 Guest HTTP Agent；命令通常以 `nt authority\system` 运行（Agent 常作为 SYSTEM 开机任务安装）。工具会通过 `whoami` 验证并显示真实身份。
+- `backend=auto`（默认）：自包含 ntwork Guest Agent 健康时走 Agent，否则回退 VIX。
+- `backend=agent`：强制 Guest Agent（自包含 Agent 或兼容的外部 Agent）；命令通常以 `nt authority\system` 运行（`guest_agent ensure` 会把本地 Agent 安装为 SYSTEM 计划任务）。工具会通过 `whoami` 验证并显示真实身份。
 - `backend=vix`：强制原生 VIX；以 `GuestUsername` 身份运行，无需 Guest 内安装。
 
 每个任务/结果都会显示 `Backend` 与 `Identity`。需要用户配置目录、映射盘、用户权限或区域设置时使用 `backend=vix`；需要 SYSTEM 权限或更高速度时使用 `backend=agent`。Agent 最多并发 4 个任务；VIX 客机操作串行。
 
 Agent URL：优先 `Guest.AgentBaseUrl`，否则通过 `getGuestIPAddress` + `Guest.AgentPort` 自动解析；健康检查有缓存，`auto` 模式下不可达时自动回退 VIX。
+
+### 自包含 Guest Agent
+
+`guest_agent action=ensure` 会把同目录的 `ntwork-guest-agent.exe` 上传到
+`C:\ProgramData\ntwork-mcp`，安装为 SYSTEM 计划任务、开放配置的 TCP 端口并等待
+`/health`。该操作要求 VM 运行、VMware Tools 可用、Guest 凭据有效，并具有 Guest 管理员
+权限。Agent 实现 `backend=agent` 所需的命令/任务/文件 API；外部 slavecomputer 风格 Agent
+仍兼容，但不再是必需依赖。若外部 Agent 已占用配置端口，`ensure` 会报告冲突，不会自动停止它。缺少截图能力的旧版自包含 Agent 会被 `ensure` 停止、替换并重新启动。Agent HTTP API 与旧 slavecomputer 协议一样没有 bearer
+token；防火墙规则限制为 `LocalSubnet`，应仅用于可信实验网络。
+
+`guest_observe` 是 GUI 自动化的快速观察路径：通过自包含 Agent 捕获当前交互式桌面，
+默认保存全分辨率 JPEG（可用 `format=png` 获取 PNG），并返回内联 JPEG 预览、前台窗口/
+进程、光标、会话和 DPI 元数据。Agent 原生路径避免 `vmrun captureScreen` 的开销，通常
+只需数百毫秒。启动/登录阶段或 Agent 不可用时仍使用 `vm_screenshot`。
+
+`guest_input` 通过自包含 Agent 操作当前交互式桌面，动作包括 `move`、`click`、
+`double_click`、`triple_click`、`right_click`、`middle_click`、`mouse_down`、
+`mouse_up`、`drag`、`wheel`、`scroll`、`key`、`hold_key`、`text`、`wait` 和
+`cursor_position`；鼠标坐标为 Guest 主屏像素。`drag` 使用 `to_x`/`to_y`，
+`hold_key`/`wait` 使用 `duration_ms`，`scroll` 使用 `direction`/`amount`，`key` 可重复。
+`guest_act` 顺序执行一批动作，并可返回最终 `guest_observe` 图像。输入与捕获由启动到
+已登录会话中的 helper 执行，因此 Guest 必须已登录且未锁屏；锁屏、UAC 安全桌面和断开的
+RDP 会话无法控制。内核冻结时输入会被拒绝。
 
 ### 命令与任务
 
@@ -433,6 +462,15 @@ umd_call(GetAllRegisters) -> umd_call(StopDebug)
 3. **引擎连接**：worker 从 `KernelDebug.EnginePath` 加载 `dbgeng.dll`，设置符号/扩展路径，使用 `net:port=<port>,key=<key>` 连接。`DEBUG_ENGOPT_INITIAL_BREAK` 让目标停在第一个事件；worker 会吸收合成的初始断下，确保第一次 `go` 落在真实断点上。
 4. **扩展**：加载 `winext;winxp` 下的 `kdexts`、`ext`、`kext`、`uext`、`DbgEngCoreDMExt`、`DbgModelApiXtn`、`JsProvider`，以及可选脚本；逐个报告警告。
 
+### 稳定的宿主机地址
+
+KDNET 把调试器宿主机 IP 存储在目标客机的 BCD 中，而不是本服务器的配置里。Wi-Fi 或 DHCP
+地址变化会使已写入的 hostip 失效，即使 VM 与 Agent 都正常，内核调试也会中断。应优先使用
+稳定的宿主机虚拟网卡地址，例如 VMware host-only 网络在宿主机一侧的地址，并保持固定。
+VMnet8 NAT 的宿主机侧地址可能无法从 NAT 客机直接访问；host-only 的 VMnet 网卡或专用
+host-only 网卡更可靠。如果宿主机地址变化，需在客机执行
+`bcdedit /set {dbgsettings} hostip <address>` 并重启。预检会报告不属于本机的 Guest hostip。
+
 ### 状态与客机保护
 
 `kd_status` 显示引擎的权威执行状态：`Go`、`Break`、`StepOver`、`StepInto` 或 `NoDebuggee`，并在内核停下时置 `frozen=true`。VMware 的电源状态在内核断下时仍显示 running，因此做客机操作前要看 `kd_status` / `get_system_state`，不要只看 `vm_list`。
@@ -523,19 +561,22 @@ MCP stdio 冒烟测试脚本：
 python -I scripts/mcp_smoke.py --config config.json readonly
 python -I scripts/mcp_smoke.py --config config.json --vm <VM_NAME> guest-smoke
 python -I scripts/mcp_smoke.py --config config.json --vm <VM_NAME> kd-smoke
+python -I scripts/mcp_smoke.py --config config.json --vm <VM_NAME> agent-smoke
 ```
 
 模式：`readonly`、`screenshot`、`offline-snapshots`、`boot-screenshot`、
 `boot-fallback`、`guest-smoke`、`lifecycle`、`umd-smoke`、`umd-attach`、
-`kd-smoke`。`umd-smoke` 首次运行可能部署约 100 MB；`kd-smoke` 需要一台已启用
-KDNET 且正在运行的 VM，测试结束后保持 VM 运行。
+`kd-smoke`、`agent-smoke`。`umd-smoke` 首次运行可能部署约 100 MB；`kd-smoke` 需要一台已启用
+KDNET 且正在运行的 VM，测试结束后保持 VM 运行。`agent-smoke` 还会调用 `guest_observe`
+和 `guest_act`。
 
 源码结构：
 
 ```text
 src/server.rs       MCP 工具与服务器说明
 src/vm/             vmrun 驱动的生命周期、快照、截图
-src/guest/          任务、VIX 执行、HTTP Agent 客户端
+src/guest/          任务、VIX 执行、Guest Agent 客户端与部署
+src/guest_agent/    自包含 Agent HTTP API、屏幕捕获与桌面输入 helper
 src/umd/            x64dbg 依赖链与 x64dbg-mcp 代理
 src/kd/             KDNET 预检、DbgEng worker、管理器
 scripts/            冒烟测试脚本
@@ -544,8 +585,11 @@ docs/               多语言文档
 
 ## 已验证
 
-- 单元测试与静态检查通过：72 个测试、`clippy -D warnings`、`fmt --check`。
-- MCP stdio：29 个工具注册；状态、列表、选择与工具发现正常。
+- 单元测试与静态检查通过：79 个测试、`clippy -D warnings`、`fmt --check`。
+- MCP stdio：33 个工具注册；状态、列表、选择与工具发现正常。
+- 自包含 Agent：通过 VIX 部署、安装为 SYSTEM 计划任务，提供命令/任务/文件服务，返回带
+  前台窗口元数据的 Agent 原生截图，执行批量输入，并通过交互式会话 helper 向 Notepad
+  注入鼠标/键盘/文本/拖拽，已用 Guest 截图验证。
 - Guest 操作：双通道、执行身份、同步/异步任务、超时/取消、文件上传下载与清理已在
   Windows 10/11 测试客机验证。
 - VM 生命周期与快照：GUI 启动、Tools/桌面就绪、暂停/恢复、重启/关机、离线加密快照
@@ -566,4 +610,4 @@ docs/               多语言文档
 
 ## License
 
-MIT，详见 [LICENSE](LICENSE)。
+MIT，详见 [LICENSE](..\LICENSE)。

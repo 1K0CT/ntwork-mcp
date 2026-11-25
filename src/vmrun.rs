@@ -227,16 +227,26 @@ async fn drain(task: tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
 }
 
 fn redacted_args(args: &[String]) -> String {
-    args.iter()
-        .map(|arg| {
-            if arg.chars().any(char::is_whitespace) {
-                format!("\"{arg}\"")
-            } else {
-                arg.clone()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = Vec::with_capacity(args.len());
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next {
+            out.push("<redacted>".to_string());
+            redact_next = false;
+            continue;
+        }
+        if arg == "-gp" || arg.eq_ignore_ascii_case("-guestpassword") {
+            out.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+        if arg.chars().any(char::is_whitespace) {
+            out.push(format!("\"{arg}\""));
+        } else {
+            out.push(arg.clone());
+        }
+    }
+    out.join(" ")
 }
 
 fn truncate(text: &str, max: usize) -> String {
@@ -292,5 +302,19 @@ mod tests {
         assert_eq!(redacted_args(&args), "-T ws start");
         let args = vec!["C:\\Virtual Machines\\a.vmx".to_string()];
         assert_eq!(redacted_args(&args), "\"C:\\Virtual Machines\\a.vmx\"");
+    }
+
+    #[test]
+    fn redacts_guest_password_arguments() {
+        let args = vec![
+            "-gu".to_string(),
+            "user".to_string(),
+            "-gp".to_string(),
+            "secret".to_string(),
+            "runProgramInGuest".to_string(),
+        ];
+        let text = redacted_args(&args);
+        assert!(!text.contains("secret"));
+        assert!(text.contains("-gp <redacted>"));
     }
 }

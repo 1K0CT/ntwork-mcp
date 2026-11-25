@@ -24,17 +24,20 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
-Binaries: `target/release/ntwork-mcp.exe` (MCP stdio server) and its sibling
-`target/release/ntwork-kd-worker.exe` (KDNET/DbgEng worker). The parent finds the
-worker next to its own executable, so build/deploy both together. Run the server
-as MCP stdio; logs go to stderr. `NTWORK_MCP_LOG=debug` for verbosity.
+Binaries: `target/release/ntwork-mcp.exe` (MCP stdio server) plus its siblings
+`target/release/ntwork-kd-worker.exe` (KDNET/DbgEng worker) and
+`target/release/ntwork-guest-agent.exe` (self-contained guest agent). The server
+finds both helpers next to its own executable, so build/deploy all three together.
+Run the server as MCP stdio; logs go to stderr. `NTWORK_MCP_LOG=debug` for verbosity.
 Portable smoke harness: `scripts/mcp_smoke.py` (modes: readonly, screenshot,
 offline-snapshots, boot-screenshot, boot-fallback, guest-smoke, lifecycle,
-umd-smoke, umd-attach, kd-smoke). `umd-smoke` deploys on first use; `umd-attach`
+umd-smoke, umd-attach, kd-smoke, agent-smoke). `umd-smoke` deploys on first use; `umd-attach`
 only discovers an already-listening debugger. `kd-smoke` connects KDNET, verifies
 the frozen guest guard, hits/deletes a breakpoint, proves a wait timeout leaves
 the target running, rejects an unresolved symbol, disconnects, and checks the
-guest still responds.
+guest still responds. `agent-smoke` ensures the self-contained guest agent and
+exercises commands, async jobs, file transfer, agent-native observation, a batch
+action, and a mouse move.
 A running release binary is locked on Windows; restart the MCP server before
 rebuilding it. Reconnecting the MCP server with the client's `/mcp` command
 starts a new server process from `target/release/ntwork-mcp.exe`, so it applies
@@ -61,15 +64,21 @@ and `vm_select` after reconnecting.
 ```
 src/
 ├── main.rs        # CLI, tracing, MCP stdio serve, managers wiring
-├── server.rs      # NtworkServer, 29 tools, server instructions
+├── server.rs      # NtworkServer, 33 tools, server instructions
 ├── config.rs      # JSON config, per-VM resources, global UserModeDebug/KernelDebug
 ├── vmrun.rs       # serialized vmrun executor (timeouts, -vp, redaction)
 ├── vm/
 │   ├── mod.rs     # VmController: target, power, snapshots, screenshot, status
 │   └── types.rs   # power/tools enums, vmrun output parsers
 ├── guest/
-│   ├── mod.rs     # GuestManager: jobs, VIX execution, backend selection
-│   └── agent.rs   # Rust client for the optional slavecomputer-style HTTP agent
+│   ├── mod.rs     # GuestManager: jobs, VIX execution, agent deployment/input
+│   └── agent.rs   # client for the self-contained or external guest agent
+├── guest_agent/
+│   ├── main.rs    # ntwork-guest-agent CLI, install, input/capture helper modes
+│   ├── server.rs  # HTTP commands/jobs/files/input/screenshot API
+│   ├── input.rs   # active-session helper, SendInput, extended action set
+│   ├── screen.rs  # active-session GDI capture, metadata, image encoding
+│   └── install.rs # SYSTEM scheduled task and firewall setup
 ├── umd/
 │   └── mod.rs     # x64dbg dependency chain, deploy/launch/token, MCP proxy
 ├── kd/
@@ -188,17 +197,59 @@ src/
 26. A lost debugger session does not mean the VM is stopped. Report it as a
     DbgEng transport loss and ask the caller to verify guest liveness; never
     hard-stop the VM or claim the guest is frozen solely from that error.
+27. The self-contained guest agent is the preferred `backend=agent` path. Deploy
+    the sibling `ntwork-guest-agent.exe` through VIX (upload + agent `--install`);
+    never make the external slavecomputer binary a build/runtime dependency.
+    Do not stop or replace an external agent automatically; report a port
+    conflict and ask the caller to stop it.
+28. Desktop input requires the self-contained agent and an active, logged-in,
+    unlocked interactive session. Launch the helper with
+    `WTSQueryUserToken` + `CreateProcessAsUser` and `winsta0\default`; run
+    `SendInput` only in that helper. Do not bypass the lock screen or a UAC
+    secure desktop, and refuse input while the kernel is frozen.
+29. Guest passwords must remain redacted from vmrun logs. `-gp` values in
+    command/transfer arguments are secret even though they are not VM
+    encryption passwords.
+30. Agent-native screenshots (`guest_observe`) require the self-contained agent
+    and an active, logged-in, unlocked interactive session. Capture and
+    `SendInput` both run in a session helper; never bypass the lock screen or a
+    UAC secure desktop. Use JPEG for GUI loops (the default; PNG is opt-in) and
+    keep `vm_screenshot` as the boot/login and fallback path. `guest_act` stops
+    at the first failed action; earlier actions are not rolled back.
 
 ## Guest execution model
 
 `GuestManager` owns host-side job records, output files, and a one-permit VIX
-execution gate. `AgentClient` is a Rust HTTP client for the optional
-slavecomputer-compatible agent (health, commands, jobs, files). Each job records
-the backend and verified identity. Agent async jobs are mirrored by a poll task
-that updates local status/output; agent outputs can be proxied while running. VIX
-jobs run an uploaded batch through `runProgramInGuest`, copy stdout/stderr, and
-clean up asynchronously. Agent batch execution uses the same batch approach to
-avoid Windows quoting pitfalls; it usually runs as SYSTEM.
+execution gate. `AgentClient` talks to the self-contained `ntwork-guest-agent`
+(commands, jobs, files, input, screen capture); the older slavecomputer agent
+remains API-compatible but is not required. Self-contained deployment uploads the
+sibling `ntwork-guest-agent.exe` to `C:\ProgramData\ntwork-mcp`, runs its
+`--install` mode through VIX, and waits for `/health`. `ensure` detects an older
+running agent without screenshot support, stops the SYSTEM task, uploads the new
+binary, and restarts it. The agent installs a SYSTEM scheduled task, opens the TCP
+port, and runs commands/files as SYSTEM. Each job records the backend and verified
+identity. Agent async jobs are mirrored by a poll task that updates local
+status/output; agent outputs can be proxied while running. VIX jobs run an uploaded
+batch through `runProgramInGuest`, copy stdout/stderr, and clean up asynchronously.
+Agent batch execution uses the same batch approach to avoid Windows quoting
+pitfalls.
+
+`guest_observe` uses `GET /screenshot?format=jpeg|png` plus `GET /screen` for
+foreground window, process, cursor, session, DPI, and capture timing. JPEG is the
+default because a full-resolution PNG is several megabytes on a typical guest
+display and transfer dominates loop latency. `guest_act` executes ordered input
+actions and optionally appends a final observation.
+
+The agent HTTP API has no bearer token (matching the legacy slavecomputer
+protocol). The installer limits the firewall rule to `LocalSubnet`; do not
+expose the port beyond a trusted lab network. Desktop input is an agent-only
+feature. The HTTP agent runs in Session 0, so a
+per-request helper is launched into the active interactive session with
+`WTSQueryUserToken` + `CreateProcessAsUser` and a `winsta0\default` desktop; the
+helper performs `SendInput` and returns over a token-authenticated loopback
+socket. The guest must be logged in and unlocked; secure/UAC desktops are not
+controllable. Mouse coordinates are guest screen pixels, primary screen only.
+Input is refused while the kernel is frozen.
 
 ## User-mode debugging model
 
@@ -276,6 +327,12 @@ reported, never enabled. `Delete`/`enable`/`disable` require a frozen target.
 
 - KDNET is UDP. TCP port checks miss conflicts; use the UDP owner table and an
   exclusive bind probe. The probe must be released before AttachKernel.
+- KDNET `hostip` is stored in the target BCD and must be a stable host address.
+  A Wi-Fi/DHCP host address can change and silently invalidate it. Prefer a
+  host-only VMware VMnet host-side address (or a dedicated host-only NIC);
+  a VMnet8 NAT host adapter may not be reachable from a NAT guest. Preflight
+  reports a guest hostip that is not assigned locally; update it with
+  `bcdedit /set {dbgsettings} hostip <address>` and reboot.
 - A live kernel requires `WaitForEvent(INFINITE)`. Finite timeouts are not
   supported by the KDNET transport. Do not use a finite timeout as a break.
 - `DEBUG_ENGOPT_INITIAL_BREAK` leaves a pending synthetic break-in. Consume it
@@ -388,24 +445,31 @@ command/transfer.
 
 ## Verification snapshot
 
-72 unit tests (67 server + 5 worker) + clippy/fmt clean. Live tests cover VM
+79 unit tests (70 server + 5 worker + 4 guest agent) + clippy/fmt clean. Live tests cover VM
 lifecycle, offline encrypted snapshots, tab reopen, boot/login screenshots,
 dual-channel guest execution and identity reporting, file transfer, empty-password
 guest access, Chinese output encoding, concurrent agent jobs, x64dbg user-mode
 debugging (deployment, token reuse, x64/x86 forwarding, SYSTEM launch), KDNET
 kernel debugging (preflight, initial break, breakpoints, wait timeout, guest-op
 guard, symbols, extensions/JS, real bugcheck analysis), and mixed-DPI
-secondary-monitor screenshots with backend fallback.
+secondary-monitor screenshots with backend fallback. Self-contained agent test:
+deployed over VIX into a Windows 10 guest, installed/ran as a SYSTEM scheduled
+task, served commands/jobs/files, returned agent-native JPEG screenshots with
+foreground/cursor metadata, executed batch input, and typed/keyboard/mouse/drag
+input through the interactive-session helper into Notepad (session 1), verified
+with guest screenshots. The fast observation path was measured at roughly 0.2-0.3
+seconds end-to-end versus about 0.8 seconds for raw `vmrun captureScreen`.
 
-## Tool catalog (29)
+## Tool catalog (33)
 
 `get_system_state`, `vm_list`, `vm_select`, `vm_set_target`, `vm_start`,
 `vm_stop`, `vm_restart`, `vm_pause`, `vm_resume`, `vm_snapshot_list`,
 `vm_snapshot_create`, `vm_snapshot_restore`, `vm_snapshot_delete`,
 `vm_screenshot`, `guest_run_command`, `guest_job`, `guest_transfer_to_vm`,
-`guest_transfer_from_vm`, `umd_status`, `umd_ensure`, `umd_list_tools`,
-`umd_call`, `kd_status`, `kd_connect`, `kd_disconnect`, `kd_control`,
-`kd_execute`, `kd_wait_for_event`, `kd_breakpoint`.
+`guest_transfer_from_vm`, `guest_agent`, `guest_observe`, `guest_input`,
+`guest_act`, `umd_status`, `umd_ensure`, `umd_list_tools`, `umd_call`,
+`kd_status`, `kd_connect`, `kd_disconnect`, `kd_control`, `kd_execute`,
+`kd_wait_for_event`, `kd_breakpoint`.
 
 ## Future work
 
