@@ -167,6 +167,123 @@ pub struct AgentScreen {
     pub meta: ScreenMeta,
 }
 
+#[derive(Clone, Debug, Serialize, Default)]
+pub struct AgentDesktopRequest {
+    pub action: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hwnd: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub root: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_depth: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_nodes: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub element_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<i32>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct AgentRectInfo {
+    #[serde(default)]
+    pub left: i32,
+    #[serde(default)]
+    pub top: i32,
+    #[serde(default)]
+    pub right: i32,
+    #[serde(default)]
+    pub bottom: i32,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct AgentWindowInfo {
+    #[serde(default)]
+    pub hwnd: u64,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub class_name: String,
+    #[serde(default)]
+    pub process_id: u32,
+    #[serde(default)]
+    pub process_name: String,
+    #[serde(default)]
+    pub rect: AgentRectInfo,
+    #[serde(default)]
+    pub minimized: bool,
+    #[serde(default)]
+    pub maximized: bool,
+    #[serde(default)]
+    pub foreground: bool,
+    #[serde(default)]
+    pub visible: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, Default)]
+pub struct AgentUiaNode {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub control_type: String,
+    #[serde(default)]
+    pub control_type_id: i32,
+    #[serde(default)]
+    pub class_name: String,
+    #[serde(default)]
+    pub automation_id: String,
+    #[serde(default)]
+    pub rect: AgentRectInfo,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub offscreen: bool,
+    #[serde(default)]
+    pub focused: bool,
+    #[serde(default)]
+    pub keyboard_focusable: bool,
+    #[serde(default)]
+    pub password: bool,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub children: Vec<AgentUiaNode>,
+}
+
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct AgentDesktopResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub message: String,
+    #[serde(default)]
+    pub windows: Vec<AgentWindowInfo>,
+    #[serde(default)]
+    pub tree: Option<AgentUiaNode>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub nodes: usize,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct AgentOutput {
     #[serde(default)]
@@ -336,6 +453,53 @@ impl AgentClient {
             meta = full;
         }
         Ok(AgentScreen { image, meta })
+    }
+
+    pub async fn desktop(
+        &self,
+        vm: &ActiveVm,
+        request: &AgentDesktopRequest,
+    ) -> Result<AgentDesktopResponse, String> {
+        let base = self
+            .base_url(vm)
+            .await
+            .ok_or_else(|| "guest agent URL unavailable".to_string())?;
+        let response = self
+            .http
+            .post(format!("{base}/desktop"))
+            .json(request)
+            .timeout(Duration::from_secs(60))
+            .send()
+            .await
+            .map_err(|err| format!("guest agent desktop request failed: {err}"))?;
+        let response = ensure_success(response).await?;
+        response
+            .json::<AgentDesktopResponse>()
+            .await
+            .map_err(|err| format!("invalid guest agent desktop response: {err}"))
+    }
+
+    pub async fn supports_desktop(&self, vm: &ActiveVm) -> bool {
+        let Some(base) = self.base_url(vm).await else {
+            return false;
+        };
+        let Ok(response) = self
+            .http
+            .get(format!("{base}/health"))
+            .timeout(HEALTH_TIMEOUT)
+            .send()
+            .await
+        else {
+            return false;
+        };
+        if !response.status().is_success() {
+            return false;
+        }
+        let body = response.text().await.unwrap_or_default();
+        body.contains("\"desktop\":true")
+            || body.contains("\"desktop\": true")
+            || body.contains("\"uia\":true")
+            || body.contains("\"uia\": true")
     }
 
     pub async fn screen_meta(&self, vm: &ActiveVm) -> Result<ScreenMeta, String> {

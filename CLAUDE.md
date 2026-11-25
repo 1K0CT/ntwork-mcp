@@ -31,13 +31,14 @@ finds both helpers next to its own executable, so build/deploy all three togethe
 Run the server as MCP stdio; logs go to stderr. `NTWORK_MCP_LOG=debug` for verbosity.
 Portable smoke harness: `scripts/mcp_smoke.py` (modes: readonly, screenshot,
 offline-snapshots, boot-screenshot, boot-fallback, guest-smoke, lifecycle,
-umd-smoke, umd-attach, kd-smoke, agent-smoke). `umd-smoke` deploys on first use; `umd-attach`
+umd-smoke, umd-attach, kd-smoke, agent-smoke, agent-ui-smoke). `umd-smoke` deploys on first use; `umd-attach`
 only discovers an already-listening debugger. `kd-smoke` connects KDNET, verifies
 the frozen guest guard, hits/deletes a breakpoint, proves a wait timeout leaves
 the target running, rejects an unresolved symbol, disconnects, and checks the
 guest still responds. `agent-smoke` ensures the self-contained guest agent and
 exercises commands, async jobs, file transfer, agent-native observation, a batch
-action, and a mouse move.
+action, and a mouse move. `agent-ui-smoke` exercises window listing, clipboard
+round-trip, and a bounded UIA tree.
 A running release binary is locked on Windows; restart the MCP server before
 rebuilding it. Reconnecting the MCP server with the client's `/mcp` command
 starts a new server process from `target/release/ntwork-mcp.exe`, so it applies
@@ -64,7 +65,7 @@ and `vm_select` after reconnecting.
 ```
 src/
 ├── main.rs        # CLI, tracing, MCP stdio serve, managers wiring
-├── server.rs      # NtworkServer, 33 tools, server instructions
+├── server.rs      # NtworkServer, 36 tools, server instructions
 ├── config.rs      # JSON config, per-VM resources, global UserModeDebug/KernelDebug
 ├── vmrun.rs       # serialized vmrun executor (timeouts, -vp, redaction)
 ├── vm/
@@ -74,10 +75,11 @@ src/
 │   ├── mod.rs     # GuestManager: jobs, VIX execution, agent deployment/input
 │   └── agent.rs   # client for the self-contained or external guest agent
 ├── guest_agent/
-│   ├── main.rs    # ntwork-guest-agent CLI, install, input/capture helper modes
-│   ├── server.rs  # HTTP commands/jobs/files/input/screenshot API
+│   ├── main.rs    # ntwork-guest-agent CLI, install, input/capture/desktop helper modes
+│   ├── server.rs  # HTTP commands/jobs/files/input/screenshot/desktop API
 │   ├── input.rs   # active-session helper, SendInput, extended action set
 │   ├── screen.rs  # active-session GDI capture, metadata, image encoding
+│   ├── desktop.rs # active-session UIA tree/actions, windows, clipboard
 │   └── install.rs # SYSTEM scheduled task and firewall setup
 ├── umd/
 │   └── mod.rs     # x64dbg dependency chain, deploy/launch/token, MCP proxy
@@ -109,7 +111,10 @@ src/
 - `Headless` defaults to **false** (GUI). `nogui` is opt-in via `headless=true`;
   headless starts lose the Workstation tab.
 - `RestoreTab` defaults to **true**. Offline snapshot create/delete closes the
-  Workstation tab; the controller reopens it with `vmware.exe <vmx>` (no `-x`).
+  Workstation tab. The controller only reopens it with `vmware.exe <vmx>` (no
+  `-x`) when the VM is already running; for a powered-off VM it deliberately
+  leaves the tab closed to avoid a Workstation-17 auto-start. Open the tab
+  manually when needed.
 - `GuestCommandSeconds` / `GuestFileTransferSeconds` are per-VM timeout overrides.
 - `Guest.TempDir` defaults to `C:\Windows\Temp` and must be space-free for the
   batch wrapper.
@@ -216,6 +221,11 @@ src/
     UAC secure desktop. Use JPEG for GUI loops (the default; PNG is opt-in) and
     keep `vm_screenshot` as the boot/login and fallback path. `guest_act` stops
     at the first failed action; earlier actions are not rolled back.
+31. The guest agent HTTP API is intentionally unauthenticated and lab-only. It
+    is for trusted, disposable/compromised-harmless test VMs on a LocalSubnet,
+    never production/shared/untrusted networks. UIA element ids are positional
+    paths valid only for the current tree; re-observe after UI changes. Do not
+    add application launch to `guest_window`; use `guest_run_command`.
 
 ## Guest execution model
 
@@ -239,6 +249,16 @@ foreground window, process, cursor, session, DPI, and capture timing. JPEG is th
 default because a full-resolution PNG is several megabytes on a typical guest
 display and transfer dominates loop latency. `guest_act` executes ordered input
 actions and optionally appends a final observation.
+
+`POST /desktop` is the stage-2 desktop surface. A third helper mode
+(`--desktop-helper`) runs UIA, window, and clipboard operations in the active
+session. UIA returns a bounded control-view tree with path ids
+(`foreground|root/0/2`, `desktop|root/...`, or `hwnd:<id>|root/...`) and supports
+invoke/set_value/focus/select/expand/collapse/toggle/scroll_into_view. Window
+management lists visible top-level windows and can focus/move/resize/minimize/
+maximize/restore; app launch is deliberately left to `guest_run_command`.
+Clipboard operations use CF_UNICODETEXT. The agent API remains unauthenticated by
+design; docs must state that it is lab-only for compromised-harmless VMs.
 
 The agent HTTP API has no bearer token (matching the legacy slavecomputer
 protocol). The installer limits the firewall rule to `LocalSubnet`; do not
@@ -387,6 +407,25 @@ reported, never enabled. `Delete`/`enable`/`disable` require a frozen target.
   strings are preserved. This x64dbg build evaluates `h`/`n` suffixes as 0, so
   they must not be passed through unchanged. `ReadMemory` etc. are untouched.
 
+## Known UIA / desktop quirks
+
+- UIA element ids are positional paths (`root/0/2`) recorded from a specific
+  tree. Menus, virtualized lists, and navigation can invalidate them; re-run
+  `guest_uia action=tree` instead of reusing stale ids.
+- `root=foreground` can resolve to a hidden utility window (for example a
+  vendor helper) even when the visible app is different. Use
+  `guest_window action=list` and `root=hwnd:<id>` when the foreground choice is
+  ambiguous.
+- UIA trees are token-heavy. Keep `max_nodes`/`max_depth` small for LLM use,
+  then re-observe a subtree when needed. `offscreen` nodes are retained so
+  virtualized controls remain addressable.
+- Window listing filters zero-area helper windows; empty-title windows with a
+  real rectangle are retained because some apps expose those.
+- Clipboard operations can fail if another process holds the clipboard; the
+  agent retries briefly and returns an actionable error.
+- Application launch is intentionally absent. Use `guest_run_command` to start
+  an app, then observe/focus its window.
+
 ## Known VMware quirks
 
 - `vmrun list` cannot distinguish paused from running. The controller caches the
@@ -404,8 +443,10 @@ reported, never enabled. `Delete`/`enable`/`disable` require a frozen target.
   Newer Tools may still refuse; fallbacks: non-empty dedicated account or agent.
 - Encrypted running VM snapshots: VIX "Authentication for encrypted virtual
   machine failed"; stop, snapshot offline, start.
-- Offline snapshot/delete closes the Workstation tab; `vmware.exe <vmx>` reopens
-  it asynchronously (a few seconds) without powering on.
+- Offline snapshot/delete closes the Workstation tab. Workstation 17 has been
+  observed powering an offline VM on while reopening its snapshot tab with
+  `vmware.exe <vmx>`; do not reopen tabs for non-running VMs. The controller
+  leaves them closed; open manually if needed.
 - `vmrun captureScreen` needs guest auth; host PrintWindow fallback works during
   boot/login and is verified. On a secondary monitor with a different DPI, a
   non-DPI-aware caller gets a virtualized `GetWindowRect` (for example 1721x975)
@@ -445,7 +486,7 @@ command/transfer.
 
 ## Verification snapshot
 
-79 unit tests (70 server + 5 worker + 4 guest agent) + clippy/fmt clean. Live tests cover VM
+82 unit tests (71 server + 5 worker + 6 guest agent) + clippy/fmt clean. Live tests cover VM
 lifecycle, offline encrypted snapshots, tab reopen, boot/login screenshots,
 dual-channel guest execution and identity reporting, file transfer, empty-password
 guest access, Chinese output encoding, concurrent agent jobs, x64dbg user-mode
@@ -458,18 +499,21 @@ task, served commands/jobs/files, returned agent-native JPEG screenshots with
 foreground/cursor metadata, executed batch input, and typed/keyboard/mouse/drag
 input through the interactive-session helper into Notepad (session 1), verified
 with guest screenshots. The fast observation path was measured at roughly 0.2-0.3
-seconds end-to-end versus about 0.8 seconds for raw `vmrun captureScreen`.
+seconds end-to-end versus about 0.8 seconds for raw `vmrun captureScreen`. Stage-2
+desktop tests covered window list/focus, clipboard set/get/clear, UIA tree,
+Notepad edit `set_value`, and File-menu `invoke`.
 
-## Tool catalog (33)
+## Tool catalog (36)
 
 `get_system_state`, `vm_list`, `vm_select`, `vm_set_target`, `vm_start`,
 `vm_stop`, `vm_restart`, `vm_pause`, `vm_resume`, `vm_snapshot_list`,
 `vm_snapshot_create`, `vm_snapshot_restore`, `vm_snapshot_delete`,
 `vm_screenshot`, `guest_run_command`, `guest_job`, `guest_transfer_to_vm`,
 `guest_transfer_from_vm`, `guest_agent`, `guest_observe`, `guest_input`,
-`guest_act`, `umd_status`, `umd_ensure`, `umd_list_tools`, `umd_call`,
-`kd_status`, `kd_connect`, `kd_disconnect`, `kd_control`, `kd_execute`,
-`kd_wait_for_event`, `kd_breakpoint`.
+`guest_act`, `guest_uia`, `guest_window`, `guest_clipboard`, `umd_status`,
+`umd_ensure`, `umd_list_tools`, `umd_call`, `kd_status`, `kd_connect`,
+`kd_disconnect`, `kd_control`, `kd_execute`, `kd_wait_for_event`,
+`kd_breakpoint`.
 
 ## Future work
 

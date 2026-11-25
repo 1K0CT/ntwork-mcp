@@ -12,7 +12,7 @@ use serde::Deserialize;
 
 use crate::config::AppConfig;
 use crate::error::VmError;
-use crate::guest::agent::AgentInputRequest;
+use crate::guest::agent::{AgentDesktopRequest, AgentInputRequest};
 use crate::guest::{BackendChoice, CommandReport, GuestManager, GuestScreen};
 use crate::kd::KernelDebugManager;
 use crate::umd::UmdManager;
@@ -391,6 +391,12 @@ pub struct VmRestartArgs {
 pub struct SnapshotListArgs {
     #[schemars(description = "Include VMware's showTree output (snapshot hierarchy).")]
     pub show_tree: Option<bool>,
+    #[schemars(
+        description = "When true and the VM is running, query the guest Windows build and match \
+                       it against snapshot names (for example 26100.9974). This is a heuristic: \
+                       vmrun does not expose a current-snapshot marker."
+    )]
+    pub detect_current: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -574,6 +580,57 @@ pub struct GuestActArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuestUiaArgs {
+    #[schemars(
+        description = "UIA action: tree, invoke, set_value, focus, select, expand, collapse, \
+                       toggle, or scroll_into_view."
+    )]
+    pub action: String,
+    #[schemars(
+        description = "UIA tree root for action=tree (or when element has no root prefix): \
+                       foreground (default), desktop, or hwnd."
+    )]
+    pub root: Option<String>,
+    #[schemars(description = "Optional top-level window handle for the UIA tree root.")]
+    pub hwnd: Option<u64>,
+    #[schemars(description = "Maximum UIA tree depth (0-24, default 10).")]
+    pub max_depth: Option<u32>,
+    #[schemars(description = "Maximum UIA tree nodes (1-400, default 150).")]
+    pub max_nodes: Option<u32>,
+    #[schemars(description = "Element id returned by action=tree, for example \
+                       foreground|root/0/2. Re-observe if the UI changed.")]
+    pub element: Option<String>,
+    #[schemars(description = "Value for action=set_value.")]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuestWindowArgs {
+    #[schemars(
+        description = "Window action: list, focus, move, resize, minimize, maximize, or restore."
+    )]
+    pub action: String,
+    #[schemars(description = "Window handle (hwnd) from action=list.")]
+    pub hwnd: Option<u64>,
+    #[schemars(description = "X coordinate for action=move.")]
+    pub x: Option<i32>,
+    #[schemars(description = "Y coordinate for action=move.")]
+    pub y: Option<i32>,
+    #[schemars(description = "Client width in pixels for action=resize.")]
+    pub width: Option<i32>,
+    #[schemars(description = "Client height in pixels for action=resize.")]
+    pub height: Option<i32>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GuestClipboardArgs {
+    #[schemars(description = "Clipboard action: get, set, or clear.")]
+    pub action: String,
+    #[schemars(description = "Unicode text for action=set.")]
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub struct ScreenshotArgs {
     #[schemars(
         description = "Optional host path for the raw PNG (must end in .png). Defaults to \
@@ -745,7 +802,9 @@ impl NtworkServer {
              runs as the guest user {guest_user}. Active guest jobs: {active_jobs}. Use \
              guest_agent action=status|ensure to inspect or provision the self-contained agent; \
              guest_observe captures the interactive desktop quickly, guest_input drives it, and \
-             guest_act batches actions with an optional final observation."
+             guest_act batches actions with an optional final observation. guest_uia inspects or \
+             acts on UI Automation elements, guest_window manages existing top-level windows, and \
+             guest_clipboard reads/writes clipboard text."
         ));
         text.push_str(
             "\nUser-mode debugging: optional x64dbg + x64dbg-mcp forwarding. Call umd_status to \
@@ -1109,7 +1168,8 @@ impl NtworkServer {
                 format!("No snapshots found on VM '{vm_name}'.")
             }
             Ok(list) => {
-                if show_tree {
+                let names = list.names.clone();
+                let mut out = if show_tree {
                     format!(
                         "Snapshots ({}) on VM '{}' (tree):\n{}",
                         list.names.len(),
@@ -1131,7 +1191,47 @@ impl NtworkServer {
                         ));
                     }
                     out.trim_end().to_string()
+                };
+                if args.detect_current.unwrap_or(false) {
+                    out.push_str("\n\n");
+                    match self
+                        .guest
+                        .run_sync("cmd /c ver", None, Some(30), BackendChoice::Auto)
+                        .await
+                    {
+                        Ok(report) => {
+                            if let Some(version) = extract_guest_version(&report.stdout) {
+                                out.push_str(&format!(
+                                    "Current guest Windows version: {version}.\n"
+                                ));
+                                if let Some(name) = matching_snapshot(&names, &version) {
+                                    out.push_str(&format!(
+                                        "Matching snapshot by version/name (heuristic): \"{name}\".\n"
+                                    ));
+                                } else {
+                                    out.push_str(
+                                        "No snapshot name matches the current guest build; the VM \
+                                         may be on a newer/unsaved state or snapshots use \
+                                         non-version names.\n",
+                                    );
+                                }
+                                out.push_str(
+                                    "vmrun does not expose a current-snapshot marker; this match \
+                                     is inferred from the guest build and snapshot names.",
+                                );
+                            } else {
+                                out.push_str(
+                                    "Could not parse the guest Windows version from `cmd /c ver`.",
+                                );
+                            }
+                        }
+                        Err(err) => out.push_str(&format!(
+                            "Current snapshot detection unavailable (VM must be running and Tools \
+                             ready): {err}"
+                        )),
+                    }
                 }
+                out
             }
         }
     }
@@ -1304,6 +1404,230 @@ impl NtworkServer {
                 }
             }
             Err(err) => CallToolResult::error(vec![ContentBlock::text(format!("ERROR: {err}"))]),
+        }
+    }
+
+    #[tool(
+        name = "guest_uia",
+        description = "Inspect or act on the Windows UI Automation tree through the self-contained \
+                       ntwork guest agent. action=tree returns a bounded element tree rooted at \
+                       the foreground window, desktop, or a specific hwnd; element ids are paths \
+                       such as foreground|root/0/2 and are valid for the current UI state. Action \
+                       modes invoke, set_value, focus, select, expand, collapse, toggle, and \
+                       scroll_into_view operate on an element id. Re-observe after UI changes. \
+                       Use guest_run_command to launch applications; this tool manages existing \
+                       UI. The guest must be logged in and unlocked."
+    )]
+    async fn guest_uia(&self, Parameters(args): Parameters<GuestUiaArgs>) -> String {
+        if let Some(reason) = self.kernel.frozen_reason().await {
+            return format!("ERROR: {reason}");
+        }
+        let action = args.action.trim().to_ascii_lowercase();
+        if action.is_empty() {
+            return "ERROR: guest_uia action is required.".to_string();
+        }
+        let request = if action == "tree" {
+            AgentDesktopRequest {
+                action: "uia_tree".to_string(),
+                root: Some(args.root.unwrap_or_else(|| "foreground".to_string())),
+                hwnd: args.hwnd,
+                max_depth: Some(args.max_depth.unwrap_or(10).min(24)),
+                max_nodes: Some(args.max_nodes.unwrap_or(150).clamp(1, 400)),
+                ..AgentDesktopRequest::default()
+            }
+        } else {
+            const ACTIONS: &[&str] = &[
+                "invoke",
+                "set_value",
+                "focus",
+                "select",
+                "expand",
+                "collapse",
+                "toggle",
+                "scroll_into_view",
+            ];
+            if !ACTIONS.contains(&action.as_str()) {
+                return format!(
+                    "ERROR: unsupported guest_uia action '{action}'. Use tree, invoke, set_value, \
+                     focus, select, expand, collapse, toggle, or scroll_into_view."
+                );
+            }
+            let Some(element) = args.element else {
+                return format!("ERROR: element is required for guest_uia action={action}.");
+            };
+            AgentDesktopRequest {
+                action: "uia_action".to_string(),
+                root: args.root,
+                hwnd: args.hwnd,
+                element: Some(element),
+                element_action: Some(action),
+                value: args.value,
+                ..AgentDesktopRequest::default()
+            }
+        };
+        match self.guest.desktop_request(request).await {
+            Ok(response) => {
+                if let Some(tree) = response.tree {
+                    match serde_json::to_string(&tree) {
+                        Ok(json) => format!(
+                            "{} (nodes={}, truncated={})\n{}",
+                            response.message, response.nodes, response.truncated, json
+                        ),
+                        Err(err) => format!("ERROR: encode UIA tree: {err}"),
+                    }
+                } else {
+                    response.message
+                }
+            }
+            Err(err) => format!("ERROR: {err}"),
+        }
+    }
+
+    #[tool(
+        name = "guest_window",
+        description = "List or control existing top-level guest windows through the self-contained \
+                       ntwork guest agent. action=list returns hwnd, title, class, process, \
+                       rectangle, and state; focus/move/resize/minimize/maximize/restore use an \
+                       hwnd from the list. Application launch is intentionally not part of this \
+                       tool: use guest_run_command to start applications. The guest must be logged \
+                       in and unlocked."
+    )]
+    async fn guest_window(&self, Parameters(args): Parameters<GuestWindowArgs>) -> String {
+        if let Some(reason) = self.kernel.frozen_reason().await {
+            return format!("ERROR: {reason}");
+        }
+        let action = args.action.trim().to_ascii_lowercase();
+        if action.is_empty() {
+            return "ERROR: guest_window action is required.".to_string();
+        }
+        let request_action = match action.as_str() {
+            "list" => "windows",
+            "focus" => "window_focus",
+            "move" => "window_move",
+            "resize" => "window_resize",
+            "minimize" => "window_minimize",
+            "maximize" => "window_maximize",
+            "restore" => "window_restore",
+            other => {
+                return format!(
+                    "ERROR: unsupported guest_window action '{other}'. Use list, focus, move, \
+                     resize, minimize, maximize, or restore."
+                );
+            }
+        };
+        if action != "list" && args.hwnd.is_none() {
+            return format!("ERROR: hwnd is required for guest_window action={action}.");
+        }
+        let request = AgentDesktopRequest {
+            action: request_action.to_string(),
+            hwnd: args.hwnd,
+            x: args.x,
+            y: args.y,
+            width: args.width,
+            height: args.height,
+            ..AgentDesktopRequest::default()
+        };
+        match self.guest.desktop_request(request).await {
+            Ok(response) if action == "list" => {
+                let mut windows = response.windows;
+                windows.sort_by_key(|window| !window.foreground);
+                let total = windows.len();
+                let mut text = format!("Visible guest windows ({total}):\n");
+                for (index, window) in windows.iter().take(100).enumerate() {
+                    let title = if window.title.is_empty() {
+                        "(no title)"
+                    } else {
+                        &window.title
+                    };
+                    text.push_str(&format!(
+                        "{}. hwnd={} pid={} {} {}{}{}{} | {} [{}] | {}x{} at ({}, {})\n",
+                        index + 1,
+                        window.hwnd,
+                        window.process_id,
+                        if window.foreground {
+                            "foreground"
+                        } else {
+                            "background"
+                        },
+                        if window.minimized { " minimized" } else { "" },
+                        if window.maximized { " maximized" } else { "" },
+                        if window.visible { "" } else { " hidden" },
+                        if window.process_name.is_empty() {
+                            "?"
+                        } else {
+                            &window.process_name
+                        },
+                        truncate_one_line(title, 120),
+                        truncate_one_line(&window.class_name, 64),
+                        window.rect.right - window.rect.left,
+                        window.rect.bottom - window.rect.top,
+                        window.rect.left,
+                        window.rect.top
+                    ));
+                }
+                if total > 100 {
+                    text.push_str(&format!("... and {} more window(s).\n", total - 100));
+                }
+                text
+            }
+            Ok(response) => response.message,
+            Err(err) => format!("ERROR: {err}"),
+        }
+    }
+
+    #[tool(
+        name = "guest_clipboard",
+        description = "Read, write, or clear the interactive guest clipboard through the \
+                       self-contained ntwork guest agent. action=get returns UTF-16 clipboard \
+                       text (truncated in the tool output for very large content), action=set \
+                       replaces it with Unicode text, and action=clear empties it. The clipboard \
+                       may contain sensitive data; this server is intended only for trusted, \
+                       disposable lab VMs."
+    )]
+    async fn guest_clipboard(&self, Parameters(args): Parameters<GuestClipboardArgs>) -> String {
+        if let Some(reason) = self.kernel.frozen_reason().await {
+            return format!("ERROR: {reason}");
+        }
+        let action = args.action.trim().to_ascii_lowercase();
+        if action.is_empty() {
+            return "ERROR: guest_clipboard action is required.".to_string();
+        }
+        let request = match action.as_str() {
+            "get" => AgentDesktopRequest {
+                action: "clipboard_get".to_string(),
+                ..AgentDesktopRequest::default()
+            },
+            "set" => AgentDesktopRequest {
+                action: "clipboard_set".to_string(),
+                text: args.text,
+                ..AgentDesktopRequest::default()
+            },
+            "clear" => AgentDesktopRequest {
+                action: "clipboard_clear".to_string(),
+                ..AgentDesktopRequest::default()
+            },
+            other => {
+                return format!(
+                    "ERROR: unsupported guest_clipboard action '{other}'. Use get, set, or clear."
+                );
+            }
+        };
+        match self.guest.desktop_request(request).await {
+            Ok(response) if action == "get" => {
+                let text = response.text.unwrap_or_default();
+                let bytes = text.len();
+                let limit = 16 * 1024;
+                let shown: String = text.chars().take(limit).collect();
+                if text.chars().count() > limit {
+                    format!(
+                        "Clipboard text ({bytes} bytes, showing first {limit} characters):\n{shown}"
+                    )
+                } else {
+                    format!("Clipboard text ({bytes} bytes):\n{shown}")
+                }
+            }
+            Ok(response) => response.message,
+            Err(err) => format!("ERROR: {err}"),
         }
     }
 
@@ -1672,6 +1996,12 @@ fn build_instructions(config: &AppConfig) -> String {
          controlled.\n\
          - `guest_act` — execute an ordered batch of guest_input actions and optionally return a \
          final guest_observe image. Earlier actions are not rolled back if a later action fails.\n\
+         - `guest_uia` — bounded Windows UI Automation tree and element actions (invoke, \
+         set_value, focus, select, expand, collapse, toggle, scroll_into_view). Element ids are \
+         paths valid for the current UI state; re-observe after changes.\n\
+         - `guest_window` — list/control existing top-level windows (focus, move, resize, \
+         minimize, maximize, restore). Use guest_run_command to launch applications.\n\
+         - `guest_clipboard` — get/set/clear interactive guest clipboard text.\n\
          - `umd_status` — read-only user-mode debugging dependency report for the active VM \
          (ports 9094/9095, cached session, C:\\Tools installs, processes, UAC, host plugin).\n\
          - `umd_ensure` — satisfy the x64dbg/x64dbg-mcp dependency chain and return a verified \
@@ -1706,9 +2036,17 @@ fn build_instructions(config: &AppConfig) -> String {
          - Desktop input and capture use a helper in the active interactive session. The guest \
          must be logged in and unlocked; lock screen, UAC/secure desktop, and a disconnected RDP \
          session are not controllable. Input is refused while the kernel is frozen.\n\
+         - UI Automation, window management, and clipboard access also run in the interactive \
+         session. `guest_uia action=tree` returns bounded control-view nodes with path ids; use \
+         `guest_uia` actions for element-level control when coordinates are fragile. \
+         `guest_window action=list` returns hwnds; `guest_clipboard` handles Unicode text. \
+         Application launch is intentionally omitted: use `guest_run_command` to start apps.\n\
          - Do not stop or replace a running external agent automatically. `guest_agent action=ensure` \
          reports a port conflict and asks the caller to stop it first. An older self-contained \
-         agent is stopped, replaced, and restarted by `ensure`.\n\n",
+         agent is stopped, replaced, and restarted by `ensure`.\n\
+         - SECURITY: the guest agent HTTP API is intentionally unauthenticated. It is intended \
+         only for trusted, disposable/compromised-harmless lab VMs on a LocalSubnet. Never expose \
+         it to production, shared, or untrusted networks.\n\n",
     );
 
     out.push_str("## Kernel debugging (KDNET + DbgEng worker)\n");
@@ -1829,7 +2167,11 @@ fn build_instructions(config: &AppConfig) -> String {
          guest_run_command or a screenshot before concluding the guest is frozen; then reconnect \
          with kd_connect.\n\
          20. kd_disconnect resumes the target. Use it before stopping/restarting the VM or \
-         restoring a snapshot when you control the sequence.\n\n",
+         restoring a snapshot when you control the sequence.\n\
+         21. The guest agent is intentionally unauthenticated and lab-only. Use it only on \
+         trusted, disposable/compromised-harmless VMs; do not expose its port outside the lab \
+         LocalSubnet. UIA element ids are paths valid only for the current UI state; re-observe \
+         after actions that change the UI. Use guest_run_command to launch applications.\n\n",
     );
 
     out.push_str("## Common workflows\n");
@@ -1846,6 +2188,10 @@ fn build_instructions(config: &AppConfig) -> String {
          - Desktop automation: guest_agent action=ensure -> guest_observe -> guest_act with a \
          short action batch (click/type/key) and observe=true -> use the returned image to decide \
          the next batch. Fall back to vm_screenshot + guest_input when the agent is unavailable.\n\
+         - UI Automation workflow: guest_window action=list -> focus the target -> guest_uia \
+         action=tree (root=foreground or hwnd) -> choose a node id -> guest_uia action=invoke or \
+         set_value -> guest_observe to verify. Re-run tree if the UI changed or a path no longer \
+         exists. Use guest_clipboard for copy/paste and guest_run_command to launch apps.\n\
          - Check identity before permission-sensitive work: guest_run_command \
          (command=\"whoami\", backend=\"agent\"|\"vix\").\n\
          - Switch VMs: vm_list -> vm_select(name) -> get_system_state.\n\
@@ -1860,6 +2206,28 @@ fn build_instructions(config: &AppConfig) -> String {
     );
 
     out
+}
+
+fn extract_guest_version(stdout: &str) -> Option<String> {
+    let start = stdout.find("10.0.")?;
+    let version: String = stdout[start..]
+        .chars()
+        .take_while(|character| {
+            character.is_ascii_digit() || *character == '.' || *character == '_'
+        })
+        .collect();
+    let version = version.trim_end_matches('.').replace('_', ".");
+    version.starts_with("10.0.").then_some(version)
+}
+
+fn matching_snapshot<'a>(names: &'a [String], version: &str) -> Option<&'a str> {
+    let suffix = version.strip_prefix("10.0.").unwrap_or(version);
+    names
+        .iter()
+        .rev()
+        .find(|name| name.as_str() == suffix)
+        .or_else(|| names.iter().rev().find(|name| name.contains(suffix)))
+        .map(String::as_str)
 }
 
 fn parse_backend(value: Option<&str>) -> Result<BackendChoice, String> {
@@ -1970,6 +2338,20 @@ mod tests {
         assert_eq!(request.to_y, Some(40));
         assert_eq!(request.duration_ms, Some(250));
         assert_eq!(request.direction.as_deref(), Some("down"));
+    }
+
+    #[test]
+    fn detects_snapshot_version_from_guest_output() {
+        let names = vec![
+            "26100.9711".to_string(),
+            "26100.9974".to_string(),
+            "last_good".to_string(),
+        ];
+        let version =
+            extract_guest_version("Microsoft Windows [Version 10.0.26100.9974]\r\n").unwrap();
+        assert_eq!(version, "10.0.26100.9974");
+        assert_eq!(matching_snapshot(&names, &version), Some("26100.9974"));
+        assert_eq!(matching_snapshot(&names, "10.0.19045.6456"), None);
     }
 
     #[test]

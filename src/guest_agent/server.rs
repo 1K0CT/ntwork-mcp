@@ -23,6 +23,7 @@ use tokio::sync::Mutex;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
+use crate::desktop::{self, DesktopRequest};
 use crate::input::{InputRequest, inject};
 use crate::screen::{self, ScreenMeta, ScreenRequest};
 
@@ -126,6 +127,7 @@ pub fn run(listen: &str, data_dir: PathBuf) -> Result<(), String> {
         .route("/input", post(input))
         .route("/screenshot", get(screenshot))
         .route("/screen", get(screen_meta))
+        .route("/desktop", post(desktop))
         .with_state(state);
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -148,9 +150,15 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "status": "ok",
         "agent": "ntwork",
         "version": env!("CARGO_PKG_VERSION"),
+        "auth": "none",
+        "intended_use": "trusted-disposable-lab-vm",
         "input": true,
         "screenshot": true,
         "screen_meta": true,
+        "desktop": true,
+        "windows": true,
+        "uia": true,
+        "clipboard": true,
         "uptime_seconds": state.started.elapsed().as_secs(),
     }))
 }
@@ -160,11 +168,17 @@ async fn status(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "hostname": hostname,
         "os": "windows",
+        "auth": "none",
+        "intended_use": "trusted-disposable-lab-vm",
         "agent_started": state.started.elapsed().as_secs(),
         "data_dir": state.data_dir,
         "input": true,
         "screenshot": true,
         "screen_meta": true,
+        "desktop": true,
+        "windows": true,
+        "uia": true,
+        "clipboard": true,
     }))
 }
 
@@ -572,6 +586,16 @@ async fn screen_meta(State(state): State<AppState>) -> Response {
             StatusCode::NOT_FOUND,
             "no screen metadata yet; call GET /screenshot first",
         ),
+    }
+}
+
+async fn desktop(Json(request): Json<DesktopRequest>) -> Response {
+    if request.action.trim().is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "action is required");
+    }
+    match desktop::request(request).await {
+        Ok(response) => Json(response).into_response(),
+        Err(err) => json_error(StatusCode::CONFLICT, &err),
     }
 }
 

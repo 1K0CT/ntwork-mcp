@@ -28,6 +28,8 @@ Modes:
                        command, an async job, file upload/download, agent-native
                        screenshot, a cursor action batch, and a mouse move
                        through the interactive-session helper.
+    agent-ui-smoke     exercise the stage-2 desktop layer: window listing,
+                       clipboard get/set/clear, and a bounded UIA tree.
 """
 
 import argparse
@@ -836,6 +838,57 @@ def mode_agent_smoke(client, args):
             pass
 
 
+def mode_agent_ui_smoke(client, args):
+    if not args.vm:
+        raise SystemExit("--vm is required for agent-ui-smoke")
+    select_if_requested(client, args.vm)
+    status = client.tool("guest_agent", {"action": "status"}, timeout=60)
+    report("guest_agent status", status)
+    if "ntwork guest agent" not in status:
+        ensured = client.tool("guest_agent", {"action": "ensure"}, timeout=600)
+        report("guest_agent ensure", ensured)
+        if ensured.startswith("ERROR"):
+            raise AssertionError("self-contained agent deployment failed")
+    if "desktop: true" not in status.lower():
+        ensured = client.tool("guest_agent", {"action": "ensure"}, timeout=600)
+        report("guest_agent ensure (desktop)", ensured)
+        if ensured.startswith("ERROR"):
+            raise AssertionError("agent desktop feature upgrade failed")
+        status = client.tool("guest_agent", {"action": "status"}, timeout=60)
+    if "desktop: true" not in status.lower():
+        raise AssertionError("self-contained agent lacks desktop features")
+
+    windows = client.tool("guest_window", {"action": "list"}, timeout=120)
+    report("guest_window list", "\n".join(windows.splitlines()[:8]))
+    if "Visible guest windows" not in windows or "hwnd=" not in windows:
+        raise AssertionError("guest_window list did not return windows")
+
+    sentinel = "ntwork-clipboard-smoke-20261125"
+    report(
+        "guest_clipboard set",
+        client.tool("guest_clipboard", {"action": "set", "text": sentinel}, timeout=60),
+    )
+    got = client.tool("guest_clipboard", {"action": "get"}, timeout=60)
+    report("guest_clipboard get", got)
+    if sentinel not in got:
+        raise AssertionError("guest_clipboard did not round-trip text")
+    report(
+        "guest_clipboard clear",
+        client.tool("guest_clipboard", {"action": "clear"}, timeout=60),
+    )
+
+    tree = client.tool(
+        "guest_uia",
+        {"action": "tree", "root": "desktop", "max_nodes": 80, "max_depth": 5},
+        timeout=120,
+    )
+    report("guest_uia tree", tree[:1200] + ("..." if len(tree) > 1200 else ""))
+    if "desktop|root" not in tree:
+        raise AssertionError("guest_uia tree did not return the desktop root")
+    if '"children"' not in tree:
+        raise AssertionError("guest_uia tree JSON is missing children")
+
+
 def mode_lifecycle(client, args):
     if not args.vm:
         raise SystemExit("--vm is required for lifecycle")
@@ -885,6 +938,7 @@ def main():
             "umd-attach",
             "kd-smoke",
             "agent-smoke",
+            "agent-ui-smoke",
         ],
     )
     parser.add_argument("--config", required=True, help="config.json path")
@@ -940,6 +994,7 @@ def main():
             "umd-attach": mode_umd_attach,
             "kd-smoke": mode_kd_smoke,
             "agent-smoke": mode_agent_smoke,
+            "agent-ui-smoke": mode_agent_ui_smoke,
         }[args.mode](client, args)
         print("\nSMOKE TEST PASSED:", args.mode)
     finally:

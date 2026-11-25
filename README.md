@@ -40,7 +40,8 @@ management.
 - Guest commands with stdout/stderr/exit-code capture, sync and async jobs
 - Host <-> guest file transfer with atomic downloads
 - Self-contained guest agent with commands, jobs, file transfer, fast
-  agent-native screenshots, and interactive desktop mouse/keyboard input
+  agent-native screenshots, interactive desktop input, UI Automation, window
+  management, and clipboard access
 - Dual guest-execution channels:
   - self-contained ntwork guest agent fast path (usually SYSTEM)
   - native VMware VIX fallback (guest user; no in-guest installation required)
@@ -259,7 +260,7 @@ Key fields:
 | `VmPassword` | VM encryption password (vmrun `-vp`), not the guest password |
 | `GuestUsername` / `GuestPassword` | Guest credentials; used by VIX and optional agent auth hints |
 | `Headless` | Default false (GUI). GUI preserves the Workstation tab |
-| `RestoreTab` | Reopen this VM's Workstation tab after snapshot operations. Default true |
+| `RestoreTab` | Reopen this VM's Workstation tab after snapshot operations when the VM is running. Default true |
 | `Kdnet` | Per-VM KDNET port and key; kernel debugging is KDNET-only |
 | `Guest.AgentPort` | in-guest HTTP agent port (default 24447) |
 | `Guest.AgentBaseUrl` | Explicit agent URL; empty means resolve from the guest IP |
@@ -291,7 +292,7 @@ Per-VM blocks win over the global `Security`, `Guest`, and `Timeouts` sections.
 describe one host debugger tree/symbol cache and host-wide launch policy, while
 KDNET port/key and all guest credentials stay per VM.
 
-## MCP tools (33)
+## MCP tools (36)
 
 | Tool | Purpose |
 | --- | --- |
@@ -308,6 +309,9 @@ KDNET port/key and all guest credentials stay per VM.
 | `guest_observe` | Fast agent-native screenshot with foreground/cursor metadata and inline preview |
 | `guest_input` | Mouse/keyboard input on the active interactive guest desktop |
 | `guest_act` | Ordered input batch with an optional final observation |
+| `guest_uia` | Bounded UI Automation tree and element-level actions |
+| `guest_window` | List and control existing top-level guest windows |
+| `guest_clipboard` | Read, write, or clear clipboard text |
 | `umd_status` | Read-only x64dbg/x64dbg-mcp dependency report for the active VM |
 | `umd_ensure` | Probe, deploy, configure, launch, and verify the active VM's debugger |
 | `umd_list_tools` | Forward `tools/list`; optionally return one tool's inputSchema |
@@ -352,10 +356,15 @@ Tools, guest credentials, and administrator rights in the guest. The agent
 implements the command/job/file API used by `backend=agent`; an external
 slavecomputer-style agent is API-compatible but is no longer required. If an
 external agent already owns the configured port, `ensure` reports the conflict
-instead of stopping it. An older self-contained agent without screenshot support
-is stopped, replaced, and restarted by `ensure`. The agent HTTP API has no bearer
-token, matching the legacy slavecomputer protocol; its firewall rule is limited
-to `LocalSubnet`. Keep it on a trusted lab network.
+instead of stopping it. An older self-contained agent without the current
+screenshot/desktop features is stopped, replaced, and restarted by `ensure`.
+
+**Security: the agent HTTP API is intentionally unauthenticated.** It is designed
+only for trusted, disposable lab/test VMs that may be compromised without
+consequence (for example, malware or exploit analysis VMs), on a `LocalSubnet`
+firewall rule. Never expose the agent port to production, shared, or untrusted
+networks. The command, file, input, window, clipboard, and UIA surfaces grant
+full interactive control of the guest.
 
 `guest_observe` is the fast observation path for GUI automation. It captures the
 active interactive desktop through the self-contained agent, saves a
@@ -376,6 +385,17 @@ coordinates are guest primary-screen pixels. `drag` takes `to_x`/`to_y`,
 the logged-in session, so the guest must be logged in and unlocked; lock screen,
 UAC/secure desktop, and disconnected RDP sessions cannot be controlled. Input is
 refused while the kernel is frozen.
+
+`guest_uia` exposes a bounded Windows UI Automation control-view tree and
+element-level actions: `invoke`, `set_value`, `focus`, `select`, `expand`,
+`collapse`, `toggle`, and `scroll_into_view`. Node ids are positional paths such
+as `foreground|root/0/2` (or `hwnd:<id>|root/...`) and are valid for the current
+UI tree; re-observe after the UI changes. `guest_window` lists visible top-level
+windows and can focus, move, resize, minimize, maximize, or restore them.
+Application launch is intentionally omitted because `guest_run_command` already
+covers it. `guest_clipboard` reads, writes, or clears Unicode clipboard text.
+These operations also use the active-session helper and are refused while the
+kernel is frozen.
 
 ### Commands and jobs
 
@@ -645,11 +665,13 @@ through `KernelDebug.Scripts` or load it explicitly with `kd_execute`.
 by this server keeps its VMware Workstation tab. `headless=true` is strictly
 opt-in for background automation.
 
-Offline snapshot create/delete closes the VM's Workstation tab. After a successful
-snapshot create/delete/restore, the server focuses or reopens the tab with
-`vmware.exe <vmx>` (no `-x`, so the VM is not powered on) when Workstation is
-running and the VM's `RestoreTab` is true. The tab may take a few seconds to
-reappear; it is idempotent and will not duplicate an existing tab.
+Offline snapshot create/delete closes the VM's Workstation tab. The server
+focuses or reopens the tab with `vmware.exe <vmx>` (no `-x`) only when the VM is
+already running, Workstation is running, and the VM's `RestoreTab` is true.
+For a powered-off VM the tab is deliberately left closed: Workstation 17 has
+been observed powering an offline VM on while reopening its snapshot tab. Open
+it manually with `vmware.exe <vmx>` when needed. Tab focus is idempotent and does
+not duplicate an existing tab.
 
 ### Boot health, desktop settle, and screenshots
 
@@ -689,6 +711,11 @@ re-verifies the snapshot list before reporting failure.
 - protected names are case-insensitive
 - the last remaining snapshot is protected by default
 - delete checks existence and suggests correct case when needed
+- `vm_snapshot_list show_tree=true detect_current=true` restores the snapshot
+  tree and, when the VM is running, compares the guest Windows build (`cmd /c
+  ver`) with snapshot names such as `26100.9974`. This is a heuristic because
+  `vmrun` does not expose a current-snapshot marker; non-version snapshot names
+  (for example `last_good`) cannot be matched by build.
 
 ### Stability and security
 
@@ -726,9 +753,10 @@ python -I scripts/mcp_smoke.py --config config.json --vm <VM_NAME> agent-smoke
 
 Modes: `readonly`, `screenshot`, `offline-snapshots`, `boot-screenshot`,
 `boot-fallback`, `guest-smoke`, `lifecycle`, `umd-smoke`, `umd-attach`,
-`kd-smoke`, `agent-smoke`. `umd-smoke` may deploy roughly 100 MB on first use;
-`kd-smoke` needs a running KDNET-enabled VM and leaves it powered on and running.
-`agent-smoke` also exercises `guest_observe` and `guest_act`.
+`kd-smoke`, `agent-smoke`, `agent-ui-smoke`. `umd-smoke` may deploy roughly 100 MB
+on first use; `kd-smoke` needs a running KDNET-enabled VM and leaves it powered on
+and running. `agent-smoke` also exercises `guest_observe` and `guest_act`;
+`agent-ui-smoke` exercises window listing, clipboard round-trip, and a UIA tree.
 
 Source layout:
 
@@ -736,7 +764,7 @@ Source layout:
 src/server.rs       MCP tools and server instructions
 src/vm/             vmrun-backed lifecycle, snapshots, screenshots
 src/guest/          jobs, VIX execution, guest-agent client/deployment
-src/guest_agent/    self-contained agent HTTP API, screen capture, and input helpers
+src/guest_agent/    self-contained agent HTTP API, screen/desktop helpers, UIA
 src/umd/            x64dbg dependency chain and x64dbg-mcp proxy
 src/kd/             KDNET preflight, DbgEng worker, manager
 scripts/            smoke harness
@@ -745,12 +773,15 @@ docs/               language documentation
 
 ## Verification
 
-- Unit tests and lint checks pass: 79 tests, `clippy -D warnings`, `fmt --check`.
-- MCP stdio: 33 tools registered; state, list, select, and tool discovery verified.
+- Unit tests and lint checks pass: 82 tests, `clippy -D warnings`, `fmt --check`.
+- MCP stdio: 36 tools registered; state, list, select, and tool discovery verified.
 - Self-contained agent: deployed over VIX, installed as a SYSTEM scheduled task,
   served commands/jobs/files, returned agent-native screenshots with foreground
   metadata, executed input batches, and injected mouse/keyboard/text/drag through
   the interactive-session helper into Notepad; verified with guest screenshots.
+- Desktop layer: window list/focus, clipboard set/get/clear, UIA tree, UIA
+  `set_value` on Notepad's edit control, and UIA `invoke` on its File menu were
+  verified live; `agent-ui-smoke` covers the read-only checks.
 - Guest operations: both backends, identity reporting, sync/async jobs,
   timeout/cancel, file upload/download, and cleanup verified on Windows 10/11
   test guests.

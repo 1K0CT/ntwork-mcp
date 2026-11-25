@@ -31,7 +31,8 @@ VM/Guest 管理通道。
 - 启动健康检查、桌面稳定等待、多显示器感知截图（副屏优先宿主机窗口截图，Guest 截图回退）
 - 客机命令执行：捕获 stdout/stderr/退出码，支持同步与异步任务
 - 宿主机 ↔ 客机文件互传（下载原子提交）
-- 自包含 Guest Agent：命令、任务、文件传输、Agent 原生截图与交互式桌面鼠标/键盘输入
+- 自包含 Guest Agent：命令、任务、文件传输、Agent 原生截图、交互式桌面鼠标/键盘输入、
+  UI Automation、窗口管理与剪贴板
 - 双通道客机执行：
   - Guest 内 HTTP Agent 快速路径（兼容 slavecomputer；通常以 SYSTEM 运行）
   - 原生 VMware VIX 回退（以 Guest 用户运行，无需在 VM 内安装任何程序）
@@ -241,7 +242,7 @@ kd_control continue -> kd_disconnect
 | `VmPassword` | VM 加密密码（vmrun `-vp`），不是 Guest 密码 |
 | `GuestUsername` / `GuestPassword` | Guest 凭据；VIX 使用，Agent 路径忽略密码 |
 | `Headless` | 默认 false（GUI），保留 Workstation 标签页 |
-| `RestoreTab` | 快照操作后自动恢复标签页，默认 true |
+| `RestoreTab` | VM 运行时在快照操作后恢复标签页，默认 true |
 | `Kdnet` | 每 VM 的 KDNET 端口与 key；内核调试只使用 KDNET |
 | `Guest.AgentPort` | Guest HTTP Agent 端口（默认 24447） |
 | `Guest.AgentBaseUrl` | 显式 Agent URL；为空时通过 Guest IP 自动解析 |
@@ -269,7 +270,7 @@ kd_control continue -> kd_disconnect
 
 每 VM 配置优先于全局 `Security` / `Guest` / `Timeouts`。`UserModeDebug` 与 `KernelDebug` 刻意保持全局：它们描述一份宿主机调试器树、符号缓存和与 VM 无关的启动策略；KDNET 端口/key 与客机凭据仍按 VM 划分。
 
-## MCP 工具（33 个）
+## MCP 工具（36 个）
 
 | 工具 | 说明 |
 | --- | --- |
@@ -286,6 +287,9 @@ kd_control continue -> kd_disconnect
 | `guest_observe` | Agent 原生快速截图，返回前台窗口/光标元数据与内联预览 |
 | `guest_input` | 在当前交互式 Guest 桌面注入鼠标/键盘输入 |
 | `guest_act` | 顺序执行一批输入动作，可选返回最终观察 |
+| `guest_uia` | 有界 UI Automation 树与元素级操作 |
+| `guest_window` | 列出并控制现有顶层窗口 |
+| `guest_clipboard` | 读取、写入或清空剪贴板文本 |
 | `umd_status` | 只读检查当前 VM 的 x64dbg/x64dbg-mcp 依赖状态 |
 | `umd_ensure` | 探测、部署、配置、启动并验证当前 VM 的调试器 |
 | `umd_list_tools` | 转发 `tools/list`；可返回单个工具的 inputSchema |
@@ -317,8 +321,12 @@ Agent URL：优先 `Guest.AgentBaseUrl`，否则通过 `getGuestIPAddress` + `Gu
 `C:\ProgramData\ntwork-mcp`，安装为 SYSTEM 计划任务、开放配置的 TCP 端口并等待
 `/health`。该操作要求 VM 运行、VMware Tools 可用、Guest 凭据有效，并具有 Guest 管理员
 权限。Agent 实现 `backend=agent` 所需的命令/任务/文件 API；外部 slavecomputer 风格 Agent
-仍兼容，但不再是必需依赖。若外部 Agent 已占用配置端口，`ensure` 会报告冲突，不会自动停止它。缺少截图能力的旧版自包含 Agent 会被 `ensure` 停止、替换并重新启动。Agent HTTP API 与旧 slavecomputer 协议一样没有 bearer
-token；防火墙规则限制为 `LocalSubnet`，应仅用于可信实验网络。
+仍兼容，但不再是必需依赖。若外部 Agent 已占用配置端口，`ensure` 会报告冲突，不会自动停止它。缺少当前截图/桌面能力的旧版自包含 Agent 会被 `ensure` 停止、替换并重新启动。
+
+**安全声明：Agent HTTP API 有意不实现连接认证。** 它只适用于可信、可丢弃且可被入侵而无损害的
+实验/测试 VM（例如恶意样本或漏洞分析环境），防火墙规则仅限 `LocalSubnet`。严禁把 Agent 端口
+暴露到生产、共享或不可信网络；命令、文件、输入、窗口、剪贴板和 UIA 接口都等价于完整的交互式
+Guest 控制权限。
 
 `guest_observe` 是 GUI 自动化的快速观察路径：通过自包含 Agent 捕获当前交互式桌面，
 默认保存全分辨率 JPEG（可用 `format=png` 获取 PNG），并返回内联 JPEG 预览、前台窗口/
@@ -333,6 +341,13 @@ token；防火墙规则限制为 `LocalSubnet`，应仅用于可信实验网络�
 `guest_act` 顺序执行一批动作，并可返回最终 `guest_observe` 图像。输入与捕获由启动到
 已登录会话中的 helper 执行，因此 Guest 必须已登录且未锁屏；锁屏、UAC 安全桌面和断开的
 RDP 会话无法控制。内核冻结时输入会被拒绝。
+
+`guest_uia` 暴露有界的 Windows UI Automation 控制视图树和元素级操作：`invoke`、
+`set_value`、`focus`、`select`、`expand`、`collapse`、`toggle`、`scroll_into_view`。
+节点 id 是位置路径（例如 `foreground|root/0/2` 或 `hwnd:<id>|root/...`），只对当前 UI
+树有效；界面变化后应重新观察。`guest_window` 列出可见顶层窗口，并可聚焦、移动、调整大小、
+最小化、最大化或恢复；应用启动有意不单独实现，使用 `guest_run_command` 即可。`guest_clipboard`
+读取、写入或清空 Unicode 剪贴板文本。这些操作同样在活动会话 helper 中执行，内核冻结时会被拒绝。
 
 ### 命令与任务
 
@@ -505,7 +520,7 @@ kd_execute command=".reload /f nt"
 
 `Headless` 默认 false，`vm_start` 默认 GUI，保留 Workstation 标签页；`headless=true` 仅用于后台自动化。
 
-关机状态下 `vm_snapshot_create` / `vm_snapshot_delete` 会关闭 Workstation 标签页。服务器在快照创建/删除/恢复成功后，若 Workstation 正在运行且该 VM `RestoreTab=true`，会用 `vmware.exe <vmx>`（不带 `-x`，不会启动 VM）重新聚焦/打开标签页；标签页可能延迟几秒出现，重复调用不会产生重复标签。
+关机状态下 `vm_snapshot_create` / `vm_snapshot_delete` 会关闭 Workstation 标签页。只有在 VM 已运行、Workstation 正在运行且该 VM `RestoreTab=true` 时，服务器才会用 `vmware.exe <vmx>`（不带 `-x`）重新聚焦/打开标签页。对于关机 VM，服务器会**故意保持标签页关闭**：已观察到 Workstation 17 在重新打开关机 VM 的快照标签页时意外启动 VM。需要时请手动用 `vmware.exe <vmx>` 打开；标签页聚焦是幂等的，不会产生重复标签。
 
 ### 启动健康、桌面稳定等待与截图
 
@@ -533,6 +548,9 @@ VMware VIX 不支持运行中加密 VM 的快照/恢复；服务器会返回“�
 - 保护名单大小写不敏感
 - 默认保护最后一个快照
 - 删除前校验存在性并给出大小写纠正建议
+- `vm_snapshot_list show_tree=true detect_current=true` 会返回快照树；VM 运行时还会通过
+  Guest 的 `cmd /c ver` 读取 Windows 版本，并与 `26100.9974` 这类快照名匹配。由于
+  `vmrun` 不提供“当前快照”标记，这只是启发式判断；`last_good` 等非版本命名无法按构建号匹配。
 
 ### 稳定性与安全
 
@@ -566,9 +584,9 @@ python -I scripts/mcp_smoke.py --config config.json --vm <VM_NAME> agent-smoke
 
 模式：`readonly`、`screenshot`、`offline-snapshots`、`boot-screenshot`、
 `boot-fallback`、`guest-smoke`、`lifecycle`、`umd-smoke`、`umd-attach`、
-`kd-smoke`、`agent-smoke`。`umd-smoke` 首次运行可能部署约 100 MB；`kd-smoke` 需要一台已启用
-KDNET 且正在运行的 VM，测试结束后保持 VM 运行。`agent-smoke` 还会调用 `guest_observe`
-和 `guest_act`。
+`kd-smoke`、`agent-smoke`、`agent-ui-smoke`。`umd-smoke` 首次运行可能部署约 100 MB；
+`kd-smoke` 需要一台已启用 KDNET 且正在运行的 VM，测试结束后保持 VM 运行。`agent-smoke`
+还会调用 `guest_observe` 和 `guest_act`；`agent-ui-smoke` 验证窗口列表、剪贴板往返与 UIA 树。
 
 源码结构：
 
@@ -576,7 +594,7 @@ KDNET 且正在运行的 VM，测试结束后保持 VM 运行。`agent-smoke` �
 src/server.rs       MCP 工具与服务器说明
 src/vm/             vmrun 驱动的生命周期、快照、截图
 src/guest/          任务、VIX 执行、Guest Agent 客户端与部署
-src/guest_agent/    自包含 Agent HTTP API、屏幕捕获与桌面输入 helper
+src/guest_agent/    自包含 Agent HTTP API、屏幕/桌面 helper、UIA
 src/umd/            x64dbg 依赖链与 x64dbg-mcp 代理
 src/kd/             KDNET 预检、DbgEng worker、管理器
 scripts/            冒烟测试脚本
@@ -585,11 +603,13 @@ docs/               多语言文档
 
 ## 已验证
 
-- 单元测试与静态检查通过：79 个测试、`clippy -D warnings`、`fmt --check`。
-- MCP stdio：33 个工具注册；状态、列表、选择与工具发现正常。
+- 单元测试与静态检查通过：82 个测试、`clippy -D warnings`、`fmt --check`。
+- MCP stdio：36 个工具注册；状态、列表、选择与工具发现正常。
 - 自包含 Agent：通过 VIX 部署、安装为 SYSTEM 计划任务，提供命令/任务/文件服务，返回带
   前台窗口元数据的 Agent 原生截图，执行批量输入，并通过交互式会话 helper 向 Notepad
   注入鼠标/键盘/文本/拖拽，已用 Guest 截图验证。
+- 桌面层：窗口列表/聚焦、剪贴板写入/读取/清空、UIA 树、Notepad 编辑控件的 `set_value`
+  以及“文件”菜单的 `invoke` 均已实测；`agent-ui-smoke` 覆盖只读检查。
 - Guest 操作：双通道、执行身份、同步/异步任务、超时/取消、文件上传下载与清理已在
   Windows 10/11 测试客机验证。
 - VM 生命周期与快照：GUI 启动、Tools/桌面就绪、暂停/恢复、重启/关机、离线加密快照

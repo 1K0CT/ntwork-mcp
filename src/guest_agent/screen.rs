@@ -387,7 +387,7 @@ fn foreground_info() -> (String, String, u32, String) {
 }
 
 #[cfg(windows)]
-fn process_name(process_id: u32) -> String {
+pub(crate) fn process_name(process_id: u32) -> String {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::Foundation::CloseHandle;

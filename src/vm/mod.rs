@@ -1047,8 +1047,19 @@ impl VmController {
                 output.detail(),
             ));
         }
+        let after_state = self.power_state_for(&vm.vmx_path).await;
+        let unexpected_start = matches!(prior_state, VmPowerState::Off | VmPowerState::Suspended)
+            && after_state == VmPowerState::Running;
+        let stop_result = if unexpected_start {
+            // Workstation 17 can power an offline VM on around snapshot
+            // creation. Restore the requested post-operation state instead of
+            // leaving a snapshot of an off VM as a running VM.
+            Some(self.stop(true).await)
+        } else {
+            None
+        };
         self.focus_or_reopen_workstation_tab(&vm, true).await;
-        Ok(format!(
+        let mut message = format!(
             "Snapshot '{name}' created on VM '{}'.{}",
             vm.name,
             if prior_state == VmPowerState::Running {
@@ -1056,7 +1067,21 @@ impl VmController {
             } else {
                 ""
             }
-        ))
+        );
+        if unexpected_start {
+            match stop_result {
+                Some(Ok(_)) => message.push_str(
+                    " WARNING: VMware powered the VM on unexpectedly after the snapshot; it was \
+                     stopped again to preserve the pre-snapshot power state.",
+                ),
+                Some(Err(err)) => message.push_str(&format!(
+                    " WARNING: VMware powered the VM on unexpectedly after the snapshot, and the \
+                     corrective stop failed: {err}. Stop it manually."
+                )),
+                None => {}
+            }
+        }
+        Ok(message)
     }
 
     pub async fn restore_snapshot(
@@ -1211,10 +1236,23 @@ impl VmController {
     }
 
     /// Workstation closes a powered-off VM's tab when vmrun mutates snapshots.
-    /// Re-open it with `vmware.exe <vmx>` (no `-x`, so the VM is not powered
-    /// on) when the UI is running and the per-VM `RestoreTab` option is set.
+    /// Re-open it with `vmware.exe <vmx>` (no `-x`) when the UI is running and
+    /// the per-VM `RestoreTab` option is set.
+    ///
+    /// Do not reopen a tab for a non-running VM: Workstation 17 has been
+    /// observed to power an offline VM on while opening its snapshot tab, which
+    /// turns a requested offline snapshot/delete into an unexpected boot. The
+    /// caller can open the tab manually; power state correctness wins over tab
+    /// convenience here.
     async fn focus_or_reopen_workstation_tab(&self, vm: &ActiveVm, respect_restore_setting: bool) {
         if respect_restore_setting && !vm.restore_tab {
+            return;
+        }
+        if self.power_state_for(&vm.vmx_path).await != VmPowerState::Running {
+            debug!(
+                vm = %vm.name,
+                "skipping Workstation tab reopen for a non-running VM to avoid an unexpected power-on"
+            );
             return;
         }
         if !is_process_running("vmware.exe") {

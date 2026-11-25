@@ -5,6 +5,7 @@
 //! is performed by a short-lived helper in the active interactive session; a
 //! Session 0 service cannot call SendInput against the user's desktop.
 
+mod desktop;
 mod input;
 mod install;
 mod screen;
@@ -43,6 +44,17 @@ fn main() {
         let token = argument(&args, "--token").unwrap_or_default();
         if let Err(err) = screen::helper_main(port, &token) {
             eprintln!("capture helper: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|arg| arg == "--desktop-helper") {
+        let port = argument(&args, "--port")
+            .and_then(|value| value.parse::<u16>().ok())
+            .unwrap_or(0);
+        let token = argument(&args, "--token").unwrap_or_default();
+        if let Err(err) = desktop::helper_main(port, &token) {
+            eprintln!("desktop helper: {err}");
             std::process::exit(1);
         }
         return;

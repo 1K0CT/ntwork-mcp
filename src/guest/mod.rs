@@ -24,7 +24,10 @@ use crate::winutil::{decode_console_output, encode_console_text};
 
 pub mod agent;
 
-use agent::{AgentClient, AgentCommandResponse, AgentInputRequest, AgentScreen};
+use agent::{
+    AgentClient, AgentCommandResponse, AgentDesktopRequest, AgentDesktopResponse,
+    AgentInputRequest, AgentScreen,
+};
 
 const MAX_OUTPUT_BYTES: u64 = 64 * 1024 * 1024;
 const SYNC_OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -571,9 +574,15 @@ impl GuestManager {
         } else {
             false
         };
+        let desktop = if local {
+            self.agent.supports_desktop(&vm).await
+        } else {
+            false
+        };
         Ok(format!(
             "Guest agent: {kind}\nVM: {}\nURL: {}\nAvailable: {available}\nIdentity: {identity}\n\
-             Screenshot: {screenshot}\nSelf-contained path: {}\nData: {}",
+             Screenshot: {screenshot}\nDesktop: {desktop}\nSecurity: unauthenticated by design; \
+             trusted disposable lab VMs only\nSelf-contained path: {}\nData: {}",
             vm.name,
             base.as_deref().unwrap_or("(no guest IP)"),
             local_agent_path()
@@ -592,7 +601,9 @@ impl GuestManager {
         let mut outdated_local = false;
         for _ in 0..20 {
             if self.agent.is_local_agent(&vm).await {
-                if self.agent.supports_screenshot(&vm).await {
+                if self.agent.supports_screenshot(&vm).await
+                    && self.agent.supports_desktop(&vm).await
+                {
                     let identity = self.agent.identity(&vm).await;
                     return Ok(format!(
                         "Self-contained guest agent is already running on {} as {identity}.",
@@ -627,7 +638,7 @@ impl GuestManager {
             )));
         }
         let install_dir = guest_agent_install_dir();
-        self.ensure_guest_dir(&vm, install_dir).await;
+        self.ensure_guest_dir(&vm, install_dir).await?;
         let guest_exe = format!(r"{install_dir}\ntwork-guest-agent.exe");
         let mut upload_error = None;
         let mut uploaded = false;
@@ -786,6 +797,40 @@ impl GuestManager {
         Ok(results)
     }
 
+    pub async fn desktop_request(
+        &self,
+        request: AgentDesktopRequest,
+    ) -> Result<AgentDesktopResponse, VmError> {
+        let vm = self.controller.guest_ready().await?;
+        if !self.agent.is_local_agent(&vm).await {
+            return Err(VmError::Refused(
+                "Desktop inspection requires the self-contained ntwork guest agent. Run \
+                 guest_agent action=ensure first."
+                    .to_string(),
+            ));
+        }
+        if !self.agent.supports_desktop(&vm).await {
+            return Err(VmError::Refused(
+                "The running ntwork guest agent does not support UI Automation/window/clipboard \
+                 actions. Run guest_agent action=ensure to upgrade it to the current build."
+                    .to_string(),
+            ));
+        }
+        let response = self
+            .agent
+            .desktop(&vm, &request)
+            .await
+            .map_err(|err| VmError::Other(format!("Guest desktop action failed: {err}")))?;
+        if !response.ok {
+            return Err(VmError::Other(
+                response
+                    .error
+                    .unwrap_or_else(|| "guest desktop action failed".to_string()),
+            ));
+        }
+        Ok(response)
+    }
+
     pub async fn capture_screen(&self, format: &str) -> Result<GuestScreen, VmError> {
         let vm = self.controller.guest_ready().await?;
         if !self.agent.is_local_agent(&vm).await {
@@ -876,7 +921,7 @@ impl GuestManager {
             )));
         }
         if let Some(parent) = guest_parent(&guest) {
-            self.ensure_guest_dir(&vm, &parent).await;
+            self.ensure_guest_dir(&vm, &parent).await?;
         }
         self.copy_to_guest(&vm, &host, &guest, timeout).await?;
         Ok(format!(
@@ -1549,7 +1594,13 @@ impl GuestManager {
                 None,
             );
         }
-        self.ensure_guest_dir(vm, &temp_dir).await;
+        if let Err(err) = self.ensure_guest_dir(vm, &temp_dir).await {
+            let _ = tokio::fs::remove_file(&host_bat).await;
+            return exec_failure(
+                format!("Could not create the guest temp directory: {err}"),
+                None,
+            );
+        }
 
         let upload_timeout = Duration::from_secs(60);
         if let Err(err) = self
@@ -1816,9 +1867,9 @@ impl GuestManager {
         }
     }
 
-    async fn ensure_guest_dir(&self, vm: &ActiveVm, dir: &str) {
+    async fn ensure_guest_dir(&self, vm: &ActiveVm, dir: &str) -> Result<(), VmError> {
         if dir.eq_ignore_ascii_case(r"C:\Windows\Temp") {
-            return;
+            return Ok(());
         }
         let key = format!(
             "{}|{}",
@@ -1826,7 +1877,54 @@ impl GuestManager {
             dir.to_ascii_lowercase()
         );
         if self.ensured_dirs.lock().await.contains(&key) {
-            return;
+            return Ok(());
+        }
+        let mut last_detail = String::new();
+        for attempt in 0..2 {
+            let args = vec![
+                "-T".to_string(),
+                "ws".to_string(),
+                "-gu".to_string(),
+                vm.guest_username.clone(),
+                "-gp".to_string(),
+                vm.guest_password.clone(),
+                "createDirectoryInGuest".to_string(),
+                vm.vmx_path.clone(),
+                dir.to_string(),
+            ];
+            match self
+                .controller
+                .run_guest_vmrun(vm, &args, Duration::from_secs(20), "guest_mkdir")
+                .await
+            {
+                Ok(output)
+                    if output.success()
+                        || output
+                            .detail()
+                            .to_ascii_lowercase()
+                            .contains("already exists")
+                        || output.detail().contains("\u{5df2}\u{5b58}\u{5728}") =>
+                {
+                    self.ensured_dirs.lock().await.insert(key);
+                    return Ok(());
+                }
+                Ok(output) => last_detail = output.detail(),
+                Err(err) => last_detail = err.to_string(),
+            }
+            if attempt == 0 {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+
+        // VIX's createDirectoryInGuest has been observed to fail transiently on
+        // a freshly restored snapshot. Fall back to cmd.exe for space-free
+        // paths; for paths with spaces, return an actionable error instead of
+        // attempting a command line that cmd would split incorrectly.
+        if dir.chars().any(char::is_whitespace) {
+            return Err(VmError::Other(format!(
+                "Could not create guest directory '{dir}': {last_detail}. The path contains \
+                 whitespace, so the cmd.exe fallback is disabled; create it manually and retry."
+            )));
         }
         let args = vec![
             "-T".to_string(),
@@ -1835,27 +1933,36 @@ impl GuestManager {
             vm.guest_username.clone(),
             "-gp".to_string(),
             vm.guest_password.clone(),
-            "createDirectoryInGuest".to_string(),
+            "runProgramInGuest".to_string(),
             vm.vmx_path.clone(),
+            r"C:\Windows\System32\cmd.exe".to_string(),
+            "/c".to_string(),
+            "mkdir".to_string(),
             dir.to_string(),
         ];
-        let result = self
+        match self
             .controller
-            .run_guest_vmrun(vm, &args, Duration::from_secs(20), "guest_mkdir")
-            .await;
-        let exists_or_created = match result {
-            Ok(output) => {
-                output.success()
+            .run_guest_vmrun(vm, &args, Duration::from_secs(20), "guest_mkdir_fallback")
+            .await
+        {
+            Ok(output)
+                if output.success()
                     || output
                         .detail()
                         .to_ascii_lowercase()
                         .contains("already exists")
-                    || output.detail().contains("\u{5df2}\u{5b58}\u{5728}")
+                    || output.detail().contains("\u{5df2}\u{5b58}\u{5728}") =>
+            {
+                self.ensured_dirs.lock().await.insert(key);
+                Ok(())
             }
-            Err(_) => false,
-        };
-        if exists_or_created {
-            self.ensured_dirs.lock().await.insert(key);
+            Ok(output) => Err(VmError::Other(format!(
+                "Could not create guest directory '{dir}': {last_detail}; cmd.exe fallback: {}",
+                output.detail()
+            ))),
+            Err(err) => Err(VmError::Other(format!(
+                "Could not create guest directory '{dir}': {last_detail}; cmd.exe fallback: {err}"
+            ))),
         }
     }
 
